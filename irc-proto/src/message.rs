@@ -188,6 +188,17 @@ impl Message {
     /// inside parameters become spaces, so a parameter can never smuggle in a
     /// second command.
     pub fn to_wire(&self) -> String {
+        self.write(false)
+    }
+
+    /// Like [`Message::to_wire`], but the last parameter is always written
+    /// as a trailing one (`:text`), the way servers send free text such as
+    /// message bodies and reasons.
+    pub fn to_wire_trailing(&self) -> String {
+        self.write(true)
+    }
+
+    fn write(&self, force_trailing: bool) -> String {
         let mut out = String::with_capacity(64);
         if !self.tags.is_empty() {
             out.push('@');
@@ -216,7 +227,7 @@ impl Message {
             }
             out.push(' ');
             let last = clean(last);
-            if last.is_empty() || last.contains(' ') || last.starts_with(':') {
+            if force_trailing || last.is_empty() || last.contains(' ') || last.starts_with(':') {
                 out.push(':');
             }
             out.push_str(&last);
@@ -367,6 +378,14 @@ mod tests {
         assert_eq!(Message::privmsg("#a", ":)").to_wire(), "PRIVMSG #a ::)");
         assert_eq!(Message::new("AWAY", &[""]).to_wire(), "AWAY :");
         assert_eq!(Message::new("AWAY", &[]).to_wire(), "AWAY");
+    }
+
+    #[test]
+    fn can_always_mark_the_last_parameter_as_trailing() {
+        let msg = Message::new("AWAY", &["brb"]);
+        assert_eq!(msg.to_wire(), "AWAY brb");
+        assert_eq!(msg.to_wire_trailing(), "AWAY :brb");
+        assert_eq!(Message::new("QUIT", &[]).to_wire_trailing(), "QUIT");
     }
 
     #[test]

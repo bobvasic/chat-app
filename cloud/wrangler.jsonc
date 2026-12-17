@@ -26,10 +26,18 @@
     { "binding": "PREVIEWS", "id": "774d1f1e7e68408fb1435b9d137cd3b4" }
   ],
   // Per device: AI features and link previews each have their own budget.
+  // Per address: new connections to the chat network.
   "ratelimits": [
     { "name": "AI_LIMIT", "namespace_id": "4101", "simple": { "limit": 30, "period": 60 } },
-    { "name": "PREVIEW_LIMIT", "namespace_id": "4102", "simple": { "limit": 60, "period": 60 } }
+    { "name": "PREVIEW_LIMIT", "namespace_id": "4102", "simple": { "limit": 60, "period": 60 } },
+    { "name": "IRC_CONNECT_LIMIT", "namespace_id": "4103", "simple": { "limit": 20, "period": 60 } }
   ],
+  // The chat network: one object holds every connection, with its own SQLite
+  // database for channels and history.
+  "durable_objects": {
+    "bindings": [{ "name": "IRC", "class_name": "IrcNetwork" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["IrcNetwork"] }],
   "vars": {
     "AI_MODEL": "@cf/google/gemma-4-26b-a4b-it",
     "AI_FALLBACK_MODEL": "@cf/openai/gpt-oss-20b",

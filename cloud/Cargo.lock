@@ -51,6 +51,7 @@ name = "chat-app-cloud"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "irc-proto",
  "js-sys",
  "serde",
  "serde-wasm-bindgen",
@@ -320,6 +321,10 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
 ]
+
+[[package]]
+name = "irc-proto"
+version = "0.1.0"
 
 [[package]]
 name = "itoa"

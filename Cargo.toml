@@ -8,6 +8,11 @@ repository = "https://github.com/bobvasic/chat-app"
 license = "ISC"
 publish = false
 
+[workspace]
+members = ["irc-proto"]
+# The cloud service builds for WebAssembly in its own workspace.
+exclude = ["cloud"]
+
 [lib]
 name = "chat_app"
 path = "src/lib.rs"
@@ -17,6 +22,7 @@ name = "chat-app"
 path = "src/main.rs"
 
 [dependencies]
+irc-proto = { path = "irc-proto" }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 pango = { version = "0.22", features = ["v1_50"] }

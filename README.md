@@ -11,7 +11,7 @@ A fast, native IRC client for the Linux desktop.
 - **Several networks at once**, each with its channels and private conversations in the sidebar.
 - **Secure by default:** encrypted connections (TLS), logging in to your registered account when you connect (SASL), and server passwords. Servers with self-signed certificates work after you allow them.
 - **Any network, any way in:** classic IRC servers by name and port, and servers you reach over WebSocket by address (`wss://example.org/irc`).
-- **Stays connected:** reconnects on its own with increasing delays, rejoins your channels and remembers them for next time.
+- **Stays connected:** reconnects on its own with increasing delays, rejoins your channels and remembers them for next time. When a server turns the login away (a members-only network without your account, a rejected access key or a wrong server password), Chat App stops trying instead of knocking again and again, and a **Log In** button asks for the right details and connects with them.
 - **Nothing missed:** on networks that keep history, such as the Chat App network, joining a channel shows the recent conversation, and after a reconnect you get exactly what was said while you were away. History takes its place by time and never counts as unread.
 - **Readable chat:** nickname colours, aligned columns, IRC colours and formatting, clickable links, and a highlight on messages that mention you.
 - **Stays out of your way:** unread and mention counts in the sidebar, desktop notifications for mentions and private messages, and joins and parts you can hide.
@@ -46,7 +46,7 @@ To try it without installing, run `cargo run --release`.
 
 With the cloud service set up (see below), press **Join the Chat App Network** on the welcome page or in the main menu. Chat App adds the network, connects with your user name as nickname and opens `#chat-app`.
 
-For any other network, press **Add a Network** (or <kbd>Ctrl</kbd>+<kbd>N</kbd>), enter the server address and a nickname, and list the channels you want to join. The address is a server name such as `irc.libera.chat`, or a full `wss://` address for servers you reach over WebSocket. If your nickname is registered, or the network is for members only, fill in the account name and password (for a private network, your access key) so Chat App logs you in when it connects.
+For any other network, press **Add a Network** (or <kbd>Ctrl</kbd>+<kbd>N</kbd>), enter the server address and a nickname, and list the channels you want to join. The address is a server name such as `irc.libera.chat`, or a full `wss://` address for servers you reach over WebSocket. If your nickname is registered, or the network is for members only, fill in the account name and password (for a private network, your access key) so Chat App logs you in when it connects. If you leave them out, or the server doesn't accept them, the conversation shows why and a **Log In** button where you enter them.
 
 Right-click a network in the sidebar to connect, disconnect or reconnect it, edit it, or remove it from Chat App; right-click a channel or private conversation to clear its messages, leave or close it. These menus act on the row you click, whichever conversation is open. Two networks with the same name, like two accounts on one server, are told apart by nickname.
 

@@ -183,6 +183,20 @@ pub enum Command {
     Reconnect,
 }
 
+/// Why a server turned the login away. Trying again with the same settings
+/// cannot help, so the connection stops until the user changes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Only people who log in to an account may use the network, and no
+    /// account was given (`FAIL * ACCOUNT_REQUIRED`).
+    AccountRequired,
+    /// The account name or password was not accepted: SASL failed, and the
+    /// server closed the connection.
+    LoginFailed,
+    /// The server password was not accepted (464).
+    PasswordIncorrect,
+}
+
 /// What happens on the connection, reported to the user interface.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetEvent {
@@ -204,6 +218,22 @@ pub enum NetEvent {
         reason: String,
         reconnect_in: Option<Duration>,
     },
+    /// The server turned the login away and closed the connection. The
+    /// connection task has stopped.
+    Refused(Refusal),
+}
+
+impl NetEvent {
+    /// Whether the connection task stops after this event.
+    pub fn is_final(&self) -> bool {
+        matches!(
+            self,
+            Self::Disconnected {
+                reconnect_in: None,
+                ..
+            } | Self::Refused(_)
+        )
+    }
 }
 
 /// Sends commands to a running connection.
@@ -250,6 +280,46 @@ enum Outcome {
     Reconnect,
     /// The connection failed or dropped.
     Lost(String),
+    /// The server turned the login away.
+    Refused(Refusal),
+}
+
+/// Watches messages that arrive before registration for signs that the
+/// server is turning the login away.
+#[derive(Debug, Default)]
+struct LoginWatch {
+    refusal: Option<Refusal>,
+    sasl_failed: bool,
+}
+
+impl LoginWatch {
+    fn note(&mut self, msg: &Message) {
+        match msg.command.as_str() {
+            "904" => self.sasl_failed = true,
+            "464" => self.refusal = Some(Refusal::PasswordIncorrect),
+            "FAIL" if msg.param(1) == Some("ACCOUNT_REQUIRED") => {
+                self.refusal = Some(if self.sasl_failed {
+                    Refusal::LoginFailed
+                } else {
+                    Refusal::AccountRequired
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// How a connection the server ended turns out: refused when the server
+    /// turned the login away before letting us in, otherwise lost, with the
+    /// server's own reason when it gave one.
+    fn outcome(&self, registered: bool, server_error: Option<String>, fallback: String) -> Outcome {
+        let refusal = self
+            .refusal
+            .or(self.sasl_failed.then_some(Refusal::LoginFailed));
+        match refusal {
+            Some(refusal) if !registered => Outcome::Refused(refusal),
+            _ => Outcome::Lost(server_error.unwrap_or(fallback)),
+        }
+    }
 }
 
 async fn run(
@@ -322,6 +392,10 @@ async fn run(
                 continue;
             }
             Outcome::Lost(reason) => reason,
+            Outcome::Refused(refusal) => {
+                emit(NetEvent::Refused(refusal));
+                return;
+            }
         };
 
         let delay = config.reconnect.delay(failures);
@@ -607,6 +681,7 @@ async fn drive(
     let mut last_sent = Instant::now();
     let mut ping_sent: Option<Instant> = None;
     let mut server_error: Option<String> = None;
+    let mut login = LoginWatch::default();
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -614,21 +689,26 @@ async fn drive(
         match flush(&mut link, &mut queue).await {
             Ok(true) => last_sent = Instant::now(),
             Ok(false) => {}
-            Err(err) => return Outcome::Lost(format!("Connection lost: {err}")),
+            Err(err) => {
+                let fallback = format!("Connection lost: {err}");
+                return login.outcome(session.is_registered(), server_error, fallback);
+            }
         }
         tokio::select! {
             received = link.receive() => {
                 let lines = match received {
                     Ok(Received::Lines(lines)) => lines,
                     Ok(Received::Closed) => {
-                        return Outcome::Lost(
-                            server_error.unwrap_or_else(|| "Connection closed by the server".into()),
-                        );
+                        let fallback = "Connection closed by the server".to_string();
+                        return login.outcome(session.is_registered(), server_error, fallback);
                     }
                     Ok(Received::Overlong) => {
                         return Outcome::Lost("The server sent an overlong line".into());
                     }
-                    Err(err) => return Outcome::Lost(format!("Connection lost: {err}")),
+                    Err(err) => {
+                        let fallback = format!("Connection lost: {err}");
+                        return login.outcome(session.is_registered(), server_error, fallback);
+                    }
                 };
                 last_activity = Instant::now();
                 ping_sent = None;
@@ -643,6 +723,9 @@ async fn drive(
                             .map(|reason| format!("Server closed the connection: {reason}"));
                     }
                     let registered = session.is_registered();
+                    if !registered {
+                        login.note(&msg);
+                    }
                     let output = session.handle(&msg, std::time::Instant::now());
                     for reply in output.send {
                         // Protocol replies must not wait behind queued chat lines.
@@ -683,7 +766,8 @@ async fn drive(
                     && now.duration_since(last_sent) >= config.websocket_keepalive
                 {
                     if let Err(err) = link.keep_alive().await {
-                        return Outcome::Lost(format!("Connection lost: {err}"));
+                        let fallback = format!("Connection lost: {err}");
+                        return login.outcome(session.is_registered(), server_error, fallback);
                     }
                     last_sent = now;
                 }

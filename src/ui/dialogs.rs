@@ -227,6 +227,153 @@ pub fn network(
     }
 }
 
+/// The login a server asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Login {
+    /// An account name and its password: on a private network, the access
+    /// key.
+    Account { name: String, password: String },
+    /// The server password.
+    ServerPassword(String),
+}
+
+impl Login {
+    fn is_complete(&self) -> bool {
+        match self {
+            Self::Account { name, password } => !name.is_empty() && !password.is_empty(),
+            Self::ServerPassword(password) => !password.is_empty(),
+        }
+    }
+}
+
+/// Asks for the login a server turned away, starting from `current`.
+pub fn log_in(
+    parent: &impl IsA<gtk::Widget>,
+    network: &str,
+    current: Login,
+    on_log_in: impl Fn(Login) + 'static,
+) {
+    let account = matches!(current, Login::Account { .. });
+    let (name_text, password_text, description) = match &current {
+        Login::Account { name, password } => (
+            name.as_str(),
+            password.as_str(),
+            "Chat App logs in to this account whenever it connects. On a private network, \
+             the password is the access key you were given.",
+        ),
+        Login::ServerPassword(password) => (
+            "",
+            password.as_str(),
+            "The password this server asks for when Chat App connects.",
+        ),
+    };
+    let name = entry_row("Account name", name_text);
+    let password = password_row(
+        if account {
+            "Password or access key"
+        } else {
+            "Server password"
+        },
+        password_text,
+    );
+    let rows: Vec<&gtk::Widget> = if account {
+        vec![name.upcast_ref(), password.upcast_ref()]
+    } else {
+        vec![password.upcast_ref()]
+    };
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .margin_top(12)
+        .margin_bottom(24)
+        .margin_start(18)
+        .margin_end(18)
+        .build();
+    content.append(&group("", Some(description), &rows));
+
+    let title = adw::WindowTitle::new("Log In", network);
+    let cancel = gtk::Button::with_mnemonic("_Cancel");
+    let submit = gtk::Button::builder()
+        .label("_Log In")
+        .use_underline(true)
+        .css_classes(["suggested-action"])
+        .build();
+    let header = adw::HeaderBar::builder()
+        .show_start_title_buttons(false)
+        .show_end_title_buttons(false)
+        .title_widget(&title)
+        .build();
+    header.pack_start(&cancel);
+    header.pack_end(&submit);
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&content));
+    let dialog = adw::Dialog::builder()
+        .title("Log In")
+        .content_width(440)
+        .child(&toolbar)
+        .build();
+
+    let read: Rc<dyn Fn() -> Login> = {
+        let (name, password) = (name.clone(), password.clone());
+        Rc::new(move || {
+            if account {
+                Login::Account {
+                    name: name.text().trim().to_string(),
+                    password: password.text().to_string(),
+                }
+            } else {
+                Login::ServerPassword(password.text().to_string())
+            }
+        })
+    };
+    let validate = {
+        let (read, submit) = (read.clone(), submit.clone());
+        move || submit.set_sensitive(read().is_complete())
+    };
+    validate();
+    for row in [name.upcast_ref::<adw::EntryRow>(), password.upcast_ref()] {
+        let validate = validate.clone();
+        row.connect_changed(move |_| validate());
+    }
+    let finish: Rc<dyn Fn()> = {
+        let dialog = dialog.clone();
+        Rc::new(move || {
+            let login = read();
+            if login.is_complete() {
+                on_log_in(login);
+                dialog.close();
+            }
+        })
+    };
+    {
+        let finish = finish.clone();
+        submit.connect_clicked(move |_| finish());
+    }
+    // Enter in the last field logs in; in the account name it moves on.
+    {
+        let finish = finish.clone();
+        password.connect_entry_activated(move |_| finish());
+    }
+    {
+        let password = password.clone();
+        name.connect_entry_activated(move |_| {
+            password.grab_focus();
+        });
+    }
+    {
+        let dialog = dialog.clone();
+        cancel.connect_clicked(move |_| {
+            dialog.close();
+        });
+    }
+    dialog.present(Some(parent));
+    if account && name.text().trim().is_empty() {
+        name.grab_focus();
+    } else {
+        password.grab_focus();
+    }
+}
+
 /// The preferences window. Every change is applied at once through `on_change`.
 pub fn preferences(
     parent: &impl IsA<gtk::Widget>,

@@ -5,7 +5,7 @@ pub mod session;
 mod tls;
 
 pub use connection::{
-    Command, ConnectionConfig, Handle, NetEvent, ReconnectPolicy, ServerAddress,
+    Command, ConnectionConfig, Handle, NetEvent, ReconnectPolicy, Refusal, ServerAddress,
     WEBSOCKET_KEEPALIVE, spawn,
 };
 pub use session::{ChannelJoin, Registration, Sasl, Session, join_messages};

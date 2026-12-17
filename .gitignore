@@ -1,6 +1,7 @@
 /target
 /cloud/target
 /cloud/build
+/cloud/dist
 /cloud/node_modules
 /cloud/.wrangler
 /cloud/.dev.vars

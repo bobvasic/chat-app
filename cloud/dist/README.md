@@ -1,1 +1,0 @@
-This folder contains the built output assets for the worker "chat-app-cloud" generated at 2026-12-17T06:32:32.637Z.

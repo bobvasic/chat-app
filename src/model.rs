@@ -86,6 +86,11 @@ impl LineKind {
     pub fn is_message(self) -> bool {
         matches!(self, Self::Message | Self::Action | Self::Notice)
     }
+
+    /// Joins, parts and quits, which the user can hide.
+    pub fn is_event(self) -> bool {
+        matches!(self, Self::Join | Self::Part | Self::Quit)
+    }
 }
 
 /// One line in a buffer.

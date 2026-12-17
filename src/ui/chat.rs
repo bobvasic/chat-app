@@ -328,10 +328,29 @@ impl ChatView {
             iter.forward_line();
         }
         let start = buffer.create_mark(None, &iter, true);
+        let heading_start = iter.offset();
         if headed {
             self.write_heading(buffer, &mut iter, line);
         }
-        self.write_line(buffer, &mut iter, line);
+        let line_start = iter.offset();
+        let time_end = self.write_line(buffer, &mut iter, line);
+        // Text written where the next line's styles begin takes those styles
+        // on; strip what belongs to the next line.
+        let tags = &self.tags;
+        let heading = buffer.iter_at_offset(heading_start);
+        let body = buffer.iter_at_offset(line_start);
+        let after_time = buffer.iter_at_offset(time_end);
+        for tag in [&tags.line, &tags.event_line, &tags.mention, &tags.time] {
+            buffer.remove_tag(tag, &heading, &body);
+        }
+        buffer.remove_tag(&tags.day, &body, &iter);
+        buffer.remove_tag(&tags.time, &after_time, &iter);
+        if !line.kind.is_event() {
+            buffer.remove_tag(&tags.event_line, &body, &iter);
+        }
+        if !line.highlight {
+            buffer.remove_tag(&tags.mention, &body, &iter);
+        }
         // The next block now starts after what was written.
         if take_heading {
             buffer.move_mark(&start, &buffer.iter_at_mark(&next_mark));
@@ -359,14 +378,21 @@ impl ChatView {
         buffer.insert_with_tags(iter, &format!("{label}\n"), &[&self.tags.day]);
     }
 
-    /// Writes one line at `iter`, leaving `iter` after it.
-    fn write_line(&mut self, buffer: &gtk::TextBuffer, iter: &mut gtk::TextIter, line: &Line) {
+    /// Writes one line at `iter`, leaving `iter` after it. Returns where
+    /// the time column ends.
+    fn write_line(
+        &mut self,
+        buffer: &gtk::TextBuffer,
+        iter: &mut gtk::TextIter,
+        line: &Line,
+    ) -> i32 {
         let start = iter.offset();
         buffer.insert_with_tags(
             iter,
             &format!("{}\t", line.time.format("%H:%M")),
             &[&self.tags.time],
         );
+        let time_end = iter.offset();
         self.insert_who(buffer, iter, line);
         buffer.insert(iter, "\t");
         let mut parts = line.text.split('\n');
@@ -379,12 +405,13 @@ impl ChatView {
 
         let first = buffer.iter_at_offset(start);
         buffer.apply_tag(&self.tags.line, &first, iter);
-        if matches!(line.kind, LineKind::Join | LineKind::Part | LineKind::Quit) {
+        if line.kind.is_event() {
             buffer.apply_tag(&self.tags.event_line, &first, iter);
         }
         if line.highlight {
             buffer.apply_tag(&self.tags.mention, &first, iter);
         }
+        time_end
     }
 
     fn text(&mut self, id: BufferId) -> gtk::TextBuffer {

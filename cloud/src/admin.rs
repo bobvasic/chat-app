@@ -1,6 +1,8 @@
-//! The owner dashboard: requests, AI cost, speed, errors and devices on one
-//! page, with forms to add and revoke device tokens. Plain HTML, no scripts.
+//! The owner dashboard: who is on the chat network, then requests, AI cost,
+//! speed, errors and devices, with forms to add and revoke device tokens.
+//! Plain HTML, no scripts.
 
+use crate::irc::Report;
 use crate::store::{DayRow, Stats, Totals, format_utc, neurons_to_usd};
 
 pub fn escape(text: &str) -> String {
@@ -82,12 +84,84 @@ fn window_cards(title: &str, totals: &Totals) -> String {
     )
 }
 
-/// The whole dashboard. `new_token` is a device just created, whose token is
-/// shown once.
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{:.0} KB", bytes as f64 / 1e3),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    }
+}
+
+/// The chat network: who is online, the busiest channels and how much is said.
+fn network_section(network: Option<(&Report, &str)>) -> String {
+    let mut out = String::from("<h2>Chat network</h2>");
+    let Some((report, address)) = network else {
+        out.push_str("<p class=empty>The network did not answer. Reload in a moment.</p>");
+        return out;
+    };
+    let stats = &report.stats;
+    out.push_str(&format!(
+        "<p class=small>Chat App connects to <code>{}</code></p><div class=cards>",
+        escape(address)
+    ));
+    let connecting = if stats.unregistered > 0 {
+        format!("{} still connecting", stats.unregistered)
+    } else {
+        String::new()
+    };
+    out.push_str(&card("Online now", &stats.users.to_string(), &connecting));
+    out.push_str(&card(
+        "Peak",
+        &stats.max_users.to_string(),
+        "most online at once",
+    ));
+    out.push_str(&card(
+        "Channels",
+        &stats.channels.to_string(),
+        "with people in them",
+    ));
+    out.push_str(&card(
+        "Messages (24 hours)",
+        &report.messages_day.to_string(),
+        &format!(
+            "{} kept as history · {}",
+            report.messages_stored,
+            size(report.storage_bytes)
+        ),
+    ));
+    out.push_str("</div>");
+    if report.channels.is_empty() {
+        out.push_str("<p class=empty>No channels yet.</p>");
+        return out;
+    }
+    out.push_str("<table><tr><th>Channel</th><th>People</th><th>Topic</th></tr>");
+    for channel in report.channels.iter().take(25) {
+        let name = if channel.secret {
+            format!(
+                "{} <span class=muted>(secret)</span>",
+                escape(&channel.name)
+            )
+        } else {
+            escape(&channel.name)
+        };
+        out.push_str(&format!(
+            "<tr><td>{name}</td><td>{}</td><td class=wrap>{}</td></tr>",
+            channel.users,
+            escape(&channel.topic)
+        ));
+    }
+    out.push_str("</table>");
+    out
+}
+
+/// The whole dashboard. `network` is the chat network's report and the
+/// address clients use; `new_token` is a device just created, whose token
+/// is shown once.
 pub fn page(
     stats: &Stats,
     model: &str,
     version: &str,
+    network: Option<(&Report, &str)>,
     new_token: Option<(&str, &str)>,
     now: i64,
 ) -> String {
@@ -108,7 +182,8 @@ pub fn page(
         ));
     }
 
-    body.push_str(&window_cards("Last 24 hours", &stats.day));
+    body.push_str(&network_section(network));
+    body.push_str(&window_cards("AI features, last 24 hours", &stats.day));
     if let Some(p95) = stats.p95_latency_day {
         body.push_str(&format!(
             "<p class=small>95% of today's requests took {p95} ms or less.</p>"
@@ -267,7 +342,7 @@ button{padding:7px 14px;border-radius:8px;border:0;background:var(--accent);colo
 button.danger{background:var(--bad)}
 .token{background:var(--card);border:2px solid var(--accent);border-radius:12px;padding:4px 16px 14px}
 .token code{display:block;font-size:15px;word-break:break-all;padding:10px;border-radius:8px;background:var(--bg)}
-.empty{color:var(--muted)}footer{margin-top:36px;font-size:13px}
+.empty{color:var(--muted)}footer{margin-top:36px;font-size:13px}td.wrap{white-space:normal}
 @media (max-width:700px){table{display:block;overflow-x:auto}}
 ";
 
@@ -312,10 +387,49 @@ mod tests {
 
     #[test]
     fn renders_an_empty_dashboard() {
-        let html = page(&Stats::default(), "model-x", "0.1.0", None, 0);
+        let html = page(&Stats::default(), "model-x", "0.1.0", None, None, 0);
         assert!(html.contains("No devices yet"));
         assert!(html.contains("model-x"));
+        assert!(html.contains("The network did not answer"));
         assert!(!html.contains("Token for"));
+    }
+
+    #[test]
+    fn shows_the_chat_network() {
+        use crate::irc::{ChannelSummary, Stats as NetworkStats};
+        let report = Report {
+            stats: NetworkStats {
+                users: 3,
+                unregistered: 1,
+                max_users: 9,
+                channels: 2,
+                ..NetworkStats::default()
+            },
+            channels: vec![ChannelSummary {
+                name: "#rust".into(),
+                users: 2,
+                topic: "<b>crabs</b>".into(),
+                secret: true,
+            }],
+            messages_day: 42,
+            messages_stored: 1234,
+            storage_bytes: 56_000,
+        };
+        let html = page(
+            &Stats::default(),
+            "m",
+            "1",
+            Some((&report, "wss://example.test/irc")),
+            None,
+            0,
+        );
+        assert!(html.contains("wss://example.test/irc"));
+        assert!(html.contains("1 still connecting"));
+        assert!(html.contains("1234 kept as history · 56 KB"));
+        assert!(html.contains("#rust <span class=muted>(secret)</span>"));
+        assert!(html.contains("&lt;b&gt;crabs&lt;/b&gt;"));
+        assert_eq!(size(999), "999 B");
+        assert_eq!(size(2_500_000), "2.5 MB");
     }
 
     #[test]
@@ -352,7 +466,7 @@ mod tests {
             }],
             ..Stats::default()
         };
-        let html = page(&stats, "m", "1", Some(("ThinkPad", "cat_secret")), 0);
+        let html = page(&stats, "m", "1", None, Some(("ThinkPad", "cat_secret")), 0);
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<script>"));
         assert!(html.contains("/admin/devices/7/revoke"));

@@ -14,7 +14,7 @@ pub mod text;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use irc_proto::{Message, Source, Tag};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub use history::{Entry, History, MemoryHistory, Ref, Selector};
 pub use state::{Ban, Cap, Channel, Conn, ConnId, Member};
@@ -83,7 +83,7 @@ pub struct Dirty {
 }
 
 /// Counts for the owner's dashboard.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stats {
     pub users: usize,
     pub unregistered: usize,
@@ -94,12 +94,24 @@ pub struct Stats {
 }
 
 /// One active channel, for the owner's dashboard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelSummary {
     pub name: String,
     pub users: usize,
     pub topic: String,
     pub secret: bool,
+}
+
+/// Everything the owner's dashboard shows about the network.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub stats: Stats,
+    pub channels: Vec<ChannelSummary>,
+    /// Channel messages in the last 24 hours.
+    pub messages_day: u64,
+    /// Channel messages kept as history.
+    pub messages_stored: u64,
+    pub storage_bytes: u64,
 }
 
 /// A message on its way to several clients. Each client gets the tags its

@@ -3,6 +3,7 @@
 /cloud/build
 /cloud/node_modules
 /cloud/.wrangler
+/cloud/.dev.vars
 .claude/settings.local.json
 *.swp
 

@@ -56,6 +56,10 @@ fn now_millis() -> u64 {
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, ctx: Context) -> worker::Result<Response> {
     let path = req.path();
+    if path == "/irc" {
+        // The network answers with a WebSocket, passed through untouched.
+        return irc_connect(req, &env).await;
+    }
     let method = req.method();
     let result = if path == "/admin" || path.starts_with("/admin/") {
         admin_route(req, &env, method, &path).await
@@ -71,6 +75,42 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> worker::Result<Response>
     headers.set("Referrer-Policy", "no-referrer")?;
     headers.set("Cache-Control", "no-store")?;
     Ok(response)
+}
+
+/// Where the network lives: one object for everyone, near its first users.
+fn network_stub(env: &Env) -> worker::Result<worker::Stub> {
+    env.durable_object("IRC")?
+        .get_by_name_with_location_hint("network", "weur")
+}
+
+/// Hands an IRC client's WebSocket to the network.
+async fn irc_connect(req: Request, env: &Env) -> worker::Result<Response> {
+    let upgrade = req.headers().get("Upgrade")?.unwrap_or_default();
+    if !upgrade.eq_ignore_ascii_case("websocket") {
+        return Response::error(
+            "This address is for IRC clients that connect over WebSocket.",
+            426,
+        );
+    }
+    let address = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
+    let outcome = env
+        .rate_limiter("IRC_CONNECT_LIMIT")?
+        .limit(address)
+        .await?;
+    if !outcome.success {
+        return Response::error("Too many connections. Wait a minute and try again.", 429);
+    }
+    network_stub(env)?.fetch_with_request(req).await
+}
+
+/// The network's numbers for the dashboard, if it answers.
+async fn network_report(env: &Env) -> Option<crate::irc::Report> {
+    let mut response = network_stub(env)
+        .ok()?
+        .fetch_with_str("https://network/report")
+        .await
+        .ok()?;
+    response.json().await.ok()
 }
 
 async fn api_route(
@@ -431,7 +471,7 @@ async fn admin_route(
     let db = env.d1("DB")?;
     let now = now_seconds();
     match (method, path) {
-        (Method::Get, "/admin") => dashboard(env, &db, now, None).await,
+        (Method::Get, "/admin") => dashboard(env, &db, &req, now, None).await,
         (Method::Post, "/admin/devices") => {
             same_origin(&req)?;
             let form = req.form_data().await?;
@@ -446,7 +486,7 @@ async fn admin_route(
             };
             let token = auth::new_token(&random_bytes()?);
             store::create_device(&db, &name, &auth::sha256_hex(&token), now).await?;
-            dashboard(env, &db, now, Some((&name, &token))).await
+            dashboard(env, &db, &req, now, Some((&name, &token))).await
         }
         (Method::Post, path)
             if path.starts_with("/admin/devices/") && path.ends_with("/revoke") =>
@@ -469,6 +509,7 @@ async fn admin_route(
 async fn dashboard(
     env: &Env,
     db: &D1Database,
+    req: &Request,
     now: i64,
     new_token: Option<(&str, &str)>,
 ) -> ApiResult<Response> {
@@ -477,8 +518,18 @@ async fn dashboard(
         .var("AI_MODEL")
         .map(|var| var.to_string())
         .unwrap_or_default();
-    let mut response =
-        Response::from_html(admin::page(&stats, &model, crate::VERSION, new_token, now))?;
+    let report = network_report(env).await;
+    let host = req.url()?.host_str().unwrap_or_default().to_string();
+    let address = format!("wss://{host}/irc");
+    let network = report.as_ref().map(|report| (report, address.as_str()));
+    let mut response = Response::from_html(admin::page(
+        &stats,
+        &model,
+        crate::VERSION,
+        network,
+        new_token,
+        now,
+    ))?;
     response.headers_mut().set(
         "Content-Security-Policy",
         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",

@@ -14,6 +14,8 @@ fn config() -> Config {
         max_per_address: 3,
         permanent_channels: vec![("#lobby".into(), "Welcome to the lobby".into())],
         history_days: 30,
+        members_only: false,
+        member_host: String::new(),
     }
 }
 
@@ -815,4 +817,332 @@ fn ison_userhost_setname_time_and_unknown_commands() {
         h.sent(1),
         [":irc.test 421 alice FROBNICATE :Unknown command"]
     );
+}
+
+// ---- Members-only networks ---------------------------------------------
+
+use super::accounts::{Logins, MemoryAccounts};
+
+/// A members-only network with the accounts bob (an operator) and alice.
+fn members() -> (Harness, Logins) {
+    let mut accounts = MemoryAccounts::default();
+    accounts.add("bob", "key-bob", true);
+    accounts.add("alice", "key-alice", false);
+    let logins = accounts.logins.clone();
+    let mut h = Harness::with(Config {
+        network_name: "RaptorLabs".into(),
+        oper: None,
+        members_only: true,
+        member_host: "raptorlabs".into(),
+        ..config()
+    });
+    h.net.set_accounts(Box::new(accounts));
+    (h, logins)
+}
+
+/// Standard base64, as SASL clients send it.
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
+            | u32::from(chunk.get(2).copied().unwrap_or(0));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(TABLE[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn plain(account: &str, key: &str) -> String {
+    base64(format!("\0{account}\0{key}").as_bytes())
+}
+
+impl Harness {
+    /// Connects, asks for SASL and starts a PLAIN login.
+    fn start_login(&mut self, id: ConnId, nick: &str) {
+        self.connect(id);
+        self.lines(
+            id,
+            &[
+                "CAP LS 302",
+                &format!("NICK {nick}"),
+                &format!("USER {nick} 0 * :{nick} Real"),
+                "CAP REQ :sasl extended-join",
+                "AUTHENTICATE PLAIN",
+            ],
+        );
+    }
+
+    /// Logs in to a member account and registers; returns what was sent.
+    fn member(&mut self, id: ConnId, nick: &str, account: &str, key: &str) -> Vec<String> {
+        self.start_login(id, nick);
+        self.line(id, &format!("AUTHENTICATE {}", plain(account, key)));
+        self.line(id, "CAP END");
+        self.sent(id)
+    }
+}
+
+#[test]
+fn members_log_in_with_sasl_plain() {
+    let (mut h, logins) = members();
+    h.connect(1);
+    h.line(1, "CAP LS 302");
+    assert!(
+        has(&h.sent(1), " sasl=PLAIN"),
+        "SASL is offered with its mechanism"
+    );
+    h.lines(1, &["NICK bob", "USER bob 0 * :Bob", "CAP REQ :sasl"]);
+    assert_eq!(h.sent(1), [":irc.test CAP bob ACK :sasl"]);
+    h.line(1, "AUTHENTICATE PLAIN");
+    assert_eq!(h.sent(1), ["AUTHENTICATE +"]);
+    h.line(1, &format!("AUTHENTICATE {}", plain("Bob", "key-bob")));
+    assert_eq!(
+        h.sent(1),
+        [
+            ":irc.test 900 bob bob!~bob@raptorlabs/bob bob :You are now logged in as bob",
+            ":irc.test 903 bob :SASL authentication successful",
+        ]
+    );
+    h.line(1, "CAP END");
+    let welcome = h.sent(1);
+    assert_eq!(
+        welcome[0],
+        ":irc.test 001 bob :Welcome to the RaptorLabs network, bob!~bob@raptorlabs/bob"
+    );
+    assert_eq!(logins.borrow().as_slice(), [("bob".to_string(), T0)]);
+    assert_eq!(
+        h.net.stats().opers,
+        1,
+        "operator accounts get operator status"
+    );
+    assert_eq!(h.net.sessions().get("bob"), Some(&1));
+    // The login is part of the record the server rebuilds itself from.
+    let saved: Conn =
+        serde_json::from_str(&serde_json::to_string(h.net.conn(1).unwrap()).unwrap()).unwrap();
+    assert_eq!(saved.account.as_deref(), Some("bob"));
+}
+
+#[test]
+fn strangers_and_wrong_keys_are_turned_away() {
+    let (mut h, logins) = members();
+    // No login at all.
+    h.connect(1);
+    h.lines(1, &["NICK mallory", "USER m 0 * :M"]);
+    let sent = h.sent(1);
+    assert_eq!(
+        sent[0],
+        ":irc.test FAIL * ACCOUNT_REQUIRED :This network is for members. Log in with your account name and access key."
+    );
+    assert!(has(&sent, "ERROR :Closing Link: h1.chatapp (Members only)"));
+    assert!(h.closed(1));
+    // Wrong keys, three times.
+    h.start_login(2, "mallory");
+    h.sent(2);
+    for attempt in 1..=3 {
+        h.line(2, &format!("AUTHENTICATE {}", plain("bob", "guess")));
+        let sent = h.sent(2);
+        assert_eq!(sent[0], ":irc.test 904 mallory :SASL authentication failed");
+        if attempt < 3 {
+            h.line(2, "AUTHENTICATE PLAIN");
+            assert_eq!(h.sent(2), ["AUTHENTICATE +"]);
+        } else {
+            assert!(has(&sent, "(Too many failed logins)"), "{sent:?}");
+        }
+    }
+    assert!(h.closed(2));
+    // Another mechanism, aborting, claiming to be someone else.
+    h.connect(3);
+    h.lines(3, &["CAP LS 302", "CAP REQ sasl", "AUTHENTICATE EXTERNAL"]);
+    let sent = h.sent(3);
+    assert!(has(&sent, " 908 * PLAIN :are available SASL mechanisms"));
+    assert!(has(&sent, " 904 * :SASL authentication failed"));
+    h.lines(3, &["AUTHENTICATE PLAIN", "AUTHENTICATE *"]);
+    assert_eq!(h.sent(3)[1], ":irc.test 906 * :SASL authentication aborted");
+    h.line(3, "AUTHENTICATE PLAIN");
+    let as_alice = base64(b"alice\0bob\0key-bob");
+    h.line(3, &format!("AUTHENTICATE {as_alice}"));
+    assert!(has(&h.sent(3), " 904 * "));
+    // Without asking for the capability first.
+    h.connect(4);
+    h.line(4, "AUTHENTICATE PLAIN");
+    assert_eq!(h.sent(4), [":irc.test 904 * :SASL authentication failed"]);
+    assert!(logins.borrow().is_empty());
+    assert_eq!(h.net.stats().users, 0);
+}
+
+#[test]
+fn clients_without_sasl_log_in_with_pass() {
+    let (mut h, _) = members();
+    h.connect(1);
+    h.lines(
+        1,
+        &[
+            "PASS alice:key-alice",
+            "NICK alice",
+            "USER alice 0 * :Alice",
+        ],
+    );
+    let sent = h.sent(1);
+    assert!(has(&sent, " 900 * "), "{sent:?}");
+    assert!(has(
+        &sent,
+        " 001 alice :Welcome to the RaptorLabs network, alice!~alice@raptorlabs/alice"
+    ));
+    assert_eq!(h.net.stats().opers, 0);
+    h.connect(2);
+    h.line(2, "PASS alice:wrong");
+    assert_eq!(
+        h.sent(2),
+        [
+            ":irc.test 464 * :Password incorrect",
+            "ERROR :Closing Link: h2.chatapp (Bad password)",
+        ]
+    );
+    assert!(h.closed(2));
+}
+
+#[test]
+fn nicknames_belong_to_accounts() {
+    let (mut h, _) = members();
+    // A stranger's unfinished connection holds no nickname.
+    h.connect(9);
+    h.lines(9, &["NICK bob", "CAP LS 302"]);
+    h.sent(9);
+    // Logged in as bob, but asked for another name: the account name wins.
+    let sent = h.member(1, "robert", "bob", "key-bob");
+    assert!(
+        has(&sent, ":robert!~robert@raptorlabs/bob NICK bob"),
+        "{sent:?}"
+    );
+    assert!(has(&sent, ":irc.test 001 bob "), "{sent:?}");
+    // A second session gets a numbered name; a suffix of one's own is kept.
+    assert!(has(&h.member(2, "bob", "bob", "key-bob"), " 001 bob_2 "));
+    assert!(has(
+        &h.member(3, "bob|phone", "bob", "key-bob"),
+        " 001 bob|phone "
+    ));
+    assert_eq!(h.net.sessions().get("bob"), Some(&3));
+    // After registration, only names the account owns.
+    h.line(2, "NICK alice");
+    assert_eq!(
+        h.sent(2),
+        [
+            ":irc.test 432 bob_2 alice :Erroneous nickname: here nicknames start with your account name"
+        ]
+    );
+    h.line(2, "NICK bob_laptop");
+    assert_eq!(h.sent(2), [":bob_2!~bob@raptorlabs/bob NICK bob_laptop"]);
+    h.line(2, "NICK bob");
+    assert!(has(
+        &h.sent(2),
+        " 433 bob_laptop bob :Nickname is already in use"
+    ));
+}
+
+#[test]
+fn joins_and_whois_show_the_account() {
+    let (mut h, _) = members();
+    h.member(1, "bob", "bob", "key-bob");
+    h.member(2, "alice", "alice", "key-alice");
+    h.line(1, "JOIN #team");
+    h.sent(1);
+    h.line(2, "JOIN #team");
+    assert_eq!(
+        h.sent(1),
+        [":alice!~alice@raptorlabs/alice JOIN #team alice :alice Real"]
+    );
+    h.clear();
+    h.line(1, "WHOIS alice");
+    let whois = h.sent(1);
+    assert!(
+        has(&whois, " 330 bob alice alice :is logged in as"),
+        "{whois:?}"
+    );
+    assert!(!has(&whois, " 313 "), "alice is not an operator");
+}
+
+#[test]
+fn the_owner_can_disconnect_accounts_and_change_operators() {
+    let (mut h, _) = members();
+    h.member(1, "bob", "bob", "key-bob");
+    h.member(2, "alice", "alice", "key-alice");
+    h.member(3, "alice", "alice", "key-alice");
+    for id in 1..=3 {
+        h.line(id, "JOIN #team");
+    }
+    h.clear();
+    h.net.set_account_oper("alice", true, h.now);
+    h.pump();
+    assert_eq!(h.sent(2), [":alice!~alice@raptorlabs/alice MODE alice +o"]);
+    assert_eq!(
+        h.sent(3),
+        [":alice_2!~alice@raptorlabs/alice MODE alice_2 +o"]
+    );
+    assert_eq!(h.net.stats().opers, 3);
+    h.net.drop_account("alice", "Access key changed", h.now);
+    h.pump();
+    assert!(h.closed(2) && h.closed(3));
+    assert!(has(
+        &h.sent(1),
+        ":alice!~alice@raptorlabs/alice QUIT :Access key changed"
+    ));
+    assert_eq!(h.net.sessions().get("alice"), None);
+    assert_eq!(h.net.stats().users, 1);
+}
+
+#[test]
+fn long_sasl_messages_come_in_chunks() {
+    let mut accounts = MemoryAccounts::default();
+    // 5 bytes of framing and 295 of key: exactly 400 characters of base64,
+    // which the client must follow with "+".
+    let exact = "k".repeat(295);
+    let long = "q".repeat(500);
+    accounts.add("bob", &exact, false);
+    accounts.add("alice", &long, false);
+    let mut h = Harness::with(Config {
+        members_only: true,
+        member_host: "team".into(),
+        ..config()
+    });
+    h.net.set_accounts(Box::new(accounts));
+
+    h.start_login(1, "bob");
+    let encoded = plain("bob", &exact);
+    assert_eq!(encoded.len(), 400);
+    h.line(1, &format!("AUTHENTICATE {encoded}"));
+    h.sent(1);
+    h.line(1, "AUTHENTICATE +");
+    assert!(has(&h.sent(1), " 903 "));
+
+    h.start_login(2, "alice");
+    let encoded = plain("alice", &long);
+    let (first, rest) = encoded.split_at(400);
+    h.line(2, &format!("AUTHENTICATE {first}"));
+    h.sent(2);
+    h.line(2, &format!("AUTHENTICATE {rest}"));
+    assert!(has(&h.sent(2), " 903 "));
+
+    h.start_login(3, "carol");
+    for _ in 0..4 {
+        h.line(3, &format!("AUTHENTICATE {}", "A".repeat(400)));
+    }
+    assert!(has(&h.sent(3), " 905 carol :SASL message too long"));
+}
+
+#[test]
+fn open_networks_offer_no_logins() {
+    let mut h = Harness::new();
+    h.connect(1);
+    h.line(1, "CAP LS 302");
+    assert!(!has(&h.sent(1), "sasl"));
+    h.line(1, "AUTHENTICATE PLAIN");
+    assert_eq!(h.sent(1), [":irc.test 904 * :SASL authentication failed"]);
+    h.lines(1, &["NICK bob", "USER bob 0 * :B", "CAP END"]);
+    assert!(has(&h.sent(1), " 001 bob "));
 }

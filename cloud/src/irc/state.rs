@@ -24,10 +24,12 @@ pub enum Cap {
     ServerTime,
     Setname,
     UserhostInNames,
+    // New capabilities go last: each one's bit is saved with live connections.
+    Sasl,
 }
 
 impl Cap {
-    pub const ALL: [Cap; 12] = [
+    pub const ALL: [Cap; 13] = [
         Cap::AwayNotify,
         Cap::Batch,
         Cap::CapNotify,
@@ -40,6 +42,7 @@ impl Cap {
         Cap::ServerTime,
         Cap::Setname,
         Cap::UserhostInNames,
+        Cap::Sasl,
     ];
 
     pub fn name(self) -> &'static str {
@@ -56,6 +59,7 @@ impl Cap {
             Cap::ServerTime => "server-time",
             Cap::Setname => "setname",
             Cap::UserhostInNames => "userhost-in-names",
+            Cap::Sasl => "sasl",
         }
     }
 
@@ -106,6 +110,12 @@ pub struct Conn {
     pub tokens_at: i64,
     /// Folded names of channels the client was invited to.
     pub invites: Vec<String>,
+    /// The member account the client logged in to.
+    pub account: Option<String>,
+    /// A SASL PLAIN login in progress: the encoded credentials so far.
+    pub sasl: Option<String>,
+    /// Failed logins on this connection.
+    pub login_failures: u8,
 }
 
 impl Conn {
@@ -241,7 +251,10 @@ mod tests {
             bits |= cap.bit();
             assert_eq!(Cap::from_name(cap.name()), Some(cap));
         }
-        assert_eq!(Cap::from_name("sasl"), None);
+        assert_eq!(Cap::from_name("account-tag"), None);
+        // Saved connections keep their bits: older capabilities never move.
+        assert_eq!(Cap::UserhostInNames.bit(), 1 << 11);
+        assert_eq!(Cap::Sasl.bit(), 1 << 12);
     }
 
     #[test]

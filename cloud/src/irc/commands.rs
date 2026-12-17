@@ -2,6 +2,7 @@
 
 use irc_proto::{Message, Source, Tag};
 
+use super::accounts::{self, Account};
 use super::history::{self, Ref, Selector};
 use super::state::{Ban, Cap, Channel, ConnId, Member};
 use super::text::{
@@ -22,12 +23,21 @@ const MAX_CHANNELS: usize = 50;
 const MAX_BANS: usize = 100;
 /// Most pending invitations one client keeps.
 const MAX_INVITES: usize = 20;
+/// SASL sends credentials in chunks of this many bytes; a full chunk means
+/// more follow.
+const SASL_CHUNK: usize = 400;
+/// Longest SASL PLAIN message accepted, encoded.
+const MAX_SASL_BYTES: usize = 1200;
 
 impl Network {
     // ---- Registration ---------------------------------------------------
 
     pub(super) fn cmd_cap(&mut self, id: ConnId, msg: &Message) {
         let sub = msg.param(0).unwrap_or("").to_ascii_uppercase();
+        let offered: Vec<Cap> = Cap::ALL
+            .into_iter()
+            .filter(|cap| self.offers(*cap))
+            .collect();
         let Some(conn) = self.conns.get_mut(&id) else {
             return;
         };
@@ -45,7 +55,15 @@ impl Network {
                     conn.caps |= Cap::CapNotify.bit();
                 }
                 self.dirty_conns.insert(id);
-                let list: Vec<&str> = Cap::ALL.iter().map(|cap| cap.name()).collect();
+                let cap_302 = conn.cap_302;
+                let list: Vec<&str> = offered
+                    .iter()
+                    .map(|cap| match cap {
+                        // Clients that speak CAP 302 learn the mechanisms up front.
+                        Cap::Sasl if cap_302 => "sasl=PLAIN",
+                        _ => cap.name(),
+                    })
+                    .collect();
                 self.cap_reply(id, "LS", &list.join(" "));
             }
             "LIST" => {
@@ -67,7 +85,7 @@ impl Network {
                         Some(name) => (true, name),
                         None => (false, token),
                     };
-                    match Cap::from_name(name) {
+                    match Cap::from_name(name).filter(|cap| offered.contains(cap)) {
                         // Clients that spoke CAP 302 keep cap-notify.
                         Some(Cap::CapNotify) if negate && conn.cap_302 => known = false,
                         Some(cap) if negate => remove |= cap.bit(),
@@ -115,6 +133,20 @@ impl Network {
             self.numeric(id, "461", &["PASS", "Not enough parameters"]);
             return;
         };
+        if self.config.members_only {
+            // Clients without SASL log in with `PASS account:key`.
+            let account = given
+                .split_once(':')
+                .and_then(|(name, key)| self.accounts.verify(name, key));
+            match account {
+                Some(account) => self.log_in(id, account),
+                None => {
+                    self.numeric(id, "464", &["Password incorrect"]);
+                    self.remove_conn(id, "Bad password", true);
+                }
+            }
+            return;
+        }
         let ok = match &self.config.password {
             Some(expected) => crate::auth::password_matches(given, expected),
             None => true,
@@ -134,14 +166,38 @@ impl Network {
             self.numeric(id, "432", &[new, "Erroneous nickname"]);
             return;
         }
+        let Some(conn) = self.conns.get(&id).cloned() else {
+            return;
+        };
+        if self.config.members_only {
+            if !conn.registered {
+                // The nickname is settled at registration, once the client
+                // has logged in; until then it holds no name.
+                if let Some(conn) = self.conns.get_mut(&id) {
+                    conn.nick = new.to_string();
+                }
+                self.dirty_conns.insert(id);
+                self.try_register(id);
+                return;
+            }
+            let account = conn.account.as_deref().unwrap_or_default();
+            if !accounts::owns_nick(account, new) {
+                self.numeric(
+                    id,
+                    "432",
+                    &[
+                        new,
+                        "Erroneous nickname: here nicknames start with your account name",
+                    ],
+                );
+                return;
+            }
+        }
         let key = fold(new);
         if self.nicks.get(&key).is_some_and(|other| *other != id) {
             self.numeric(id, "433", &[new, "Nickname is already in use"]);
             return;
         }
-        let Some(conn) = self.conns.get(&id).cloned() else {
-            return;
-        };
         if conn.nick == new {
             return;
         }
@@ -179,6 +235,131 @@ impl Network {
         }
         self.dirty_conns.insert(id);
         self.try_register(id);
+    }
+
+    /// SASL PLAIN: `AUTHENTICATE PLAIN`, then the base64 of
+    /// `authzid NUL account NUL key` in chunks of 400 bytes.
+    pub(super) fn cmd_authenticate(&mut self, id: ConnId, msg: &Message) {
+        let Some(conn) = self.conns.get(&id) else {
+            return;
+        };
+        if !self.config.members_only || !conn.has(Cap::Sasl) {
+            self.numeric(id, "904", &["SASL authentication failed"]);
+            return;
+        }
+        if conn.registered || conn.account.is_some() {
+            self.numeric(id, "907", &["You have already authenticated using SASL"]);
+            return;
+        }
+        let Some(arg) = msg.param(0).filter(|a| !a.is_empty()).map(str::to_string) else {
+            self.numeric(id, "461", &["AUTHENTICATE", "Not enough parameters"]);
+            return;
+        };
+        let pending = conn.sasl.clone();
+        if arg == "*" {
+            self.set_sasl(id, None);
+            self.numeric(id, "906", &["SASL authentication aborted"]);
+            return;
+        }
+        let Some(mut encoded) = pending else {
+            if arg.eq_ignore_ascii_case("PLAIN") {
+                self.set_sasl(id, Some(String::new()));
+                let go_ahead = Message::new("AUTHENTICATE", &["+"]);
+                self.send(id, &go_ahead);
+            } else {
+                self.numeric(id, "908", &["PLAIN", "are available SASL mechanisms"]);
+                self.numeric(id, "904", &["SASL authentication failed"]);
+            }
+            return;
+        };
+        if arg != "+" {
+            encoded.push_str(&arg);
+        }
+        if encoded.len() > MAX_SASL_BYTES {
+            self.set_sasl(id, None);
+            self.numeric(id, "905", &["SASL message too long"]);
+            self.login_failed(id, "");
+            return;
+        }
+        if arg.len() == SASL_CHUNK {
+            self.set_sasl(id, Some(encoded));
+            return;
+        }
+        self.set_sasl(id, None);
+        let credentials = crate::auth::base64_decode(&encoded)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default();
+        let mut parts = credentials.split('\0');
+        let (authzid, name, key) = (
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        );
+        // Logging in as someone else isn't a thing here.
+        let same = authzid.is_empty() || fold(authzid) == fold(name);
+        let account = if same && parts.next().is_none() {
+            self.accounts.verify(name, key)
+        } else {
+            None
+        };
+        match account {
+            Some(account) => {
+                self.log_in(id, account);
+                self.numeric(id, "903", &["SASL authentication successful"]);
+            }
+            None => {
+                self.numeric(id, "904", &["SASL authentication failed"]);
+                let name = truncate(name, accounts::ACCOUNTLEN).to_string();
+                self.login_failed(id, &name);
+            }
+        }
+    }
+
+    fn set_sasl(&mut self, id: ConnId, state: Option<String>) {
+        if let Some(conn) = self.conns.get_mut(&id) {
+            conn.sasl = state;
+            self.dirty_conns.insert(id);
+        }
+    }
+
+    /// The client proved it holds the account's key. Its host becomes the
+    /// account's, so no one ever sees a member's address.
+    fn log_in(&mut self, id: ConnId, account: Account) {
+        let host = format!("{}/{}", self.config.member_host, account.name);
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        conn.account = Some(account.name.clone());
+        conn.host = host;
+        conn.oper = account.oper;
+        conn.login_failures = 0;
+        let mask = conn.mask();
+        self.dirty_conns.insert(id);
+        self.accounts.logged_in(&account.name, self.now);
+        self.numeric(
+            id,
+            "900",
+            &[
+                &mask,
+                &account.name,
+                &format!("You are now logged in as {}", account.name),
+            ],
+        );
+        super::log_event("irc_login", &account.name);
+    }
+
+    /// Counts a failed login; too many close the connection.
+    fn login_failed(&mut self, id: ConnId, name: &str) {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        conn.login_failures = conn.login_failures.saturating_add(1);
+        let failures = conn.login_failures;
+        self.dirty_conns.insert(id);
+        super::log_event("irc_login_failed", name);
+        if failures >= super::MAX_LOGIN_FAILURES {
+            self.remove_conn(id, "Too many failed logins", true);
+        }
     }
 
     pub(super) fn cmd_ping(&mut self, id: ConnId, msg: &Message) {
@@ -307,7 +488,11 @@ impl Network {
             Self::user_msg(
                 &conn,
                 "JOIN",
-                vec![shown.clone(), "*".into(), conn.realname.clone()],
+                vec![
+                    shown.clone(),
+                    conn.account.clone().unwrap_or_else(|| "*".into()),
+                    conn.realname.clone(),
+                ],
             ),
             now,
         );
@@ -994,6 +1179,9 @@ impl Network {
         }
         if target.oper {
             self.numeric(id, "313", &[&shown, "is an IRC operator"]);
+        }
+        if let Some(account) = &target.account {
+            self.numeric(id, "330", &[&shown, account, "is logged in as"]);
         }
         self.numeric(id, "671", &[&shown, "is using a secure connection"]);
         let idle = ((self.now - target.idle_since) / 1000).max(0).to_string();

@@ -434,6 +434,7 @@ mod tests {
             messages_day: 42,
             messages_stored: 1234,
             storage_bytes: 56_000,
+            ..Report::default()
         };
         let html = page(
             &Stats::default(),

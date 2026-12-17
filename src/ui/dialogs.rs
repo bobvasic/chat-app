@@ -143,7 +143,7 @@ pub fn network(
     ));
     page.add(&group(
         "Account",
-        Some("If your nickname is registered, Chat App logs in to the account when it connects. Leave these empty otherwise."),
+        Some("Chat App logs in to this account when it connects: your registered nickname, or your account on a private network with its access key as the password. Leave these empty otherwise."),
         &[form.account.upcast_ref(), form.account_password.upcast_ref()],
     ));
     page.add(&group(

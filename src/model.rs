@@ -896,10 +896,15 @@ impl Network {
                     out,
                 );
             }
-            "903" => {
-                let text = "Logged in to your account";
+            // Logged in: 900 names the account; 903 only repeats it.
+            "900" => {
+                let text = match msg.param(2) {
+                    Some(account) => format!("Logged in as {account}"),
+                    None => "Logged in to your account".to_string(),
+                };
                 self.push_line(0, Line::new(time, LineKind::Info, None, text), view, out);
             }
+            "903" => {}
             "902" | "904" | "905" | "906" => {
                 let text = format!(
                     "Could not log in to your account: {}",
@@ -940,6 +945,8 @@ impl Network {
         out: &mut Vec<Change>,
     ) {
         let text = match msg.command.as_str() {
+            // Server name, version and mode letters: 002 already says the version.
+            "004" => String::new(),
             // User counts: the numbers come again in the sentence after them.
             "265" | "266" => msg.params.last().cloned().unwrap_or_default(),
             _ => msg.params.get(1..).unwrap_or_default().join(" "),
@@ -1701,6 +1708,25 @@ mod tests {
         assert_eq!(lines(&changes)[0].1.text, "Current local users 12, max 34");
         let changes = feed(&mut state, ":srv 251 alice :There are 5 users");
         assert_eq!(lines(&changes)[0].1.text, "There are 5 users");
+        let changes = feed(&mut state, ":srv 004 alice srv v1 io biklmnostv bklov");
+        assert!(lines(&changes).is_empty(), "004 repeats what 002 says");
+    }
+
+    #[test]
+    fn logins_are_reported_once_by_account() {
+        let mut state = state();
+        let changes = feed(
+            &mut state,
+            ":srv 900 alice alice!a@team/alice alice :You are now logged in as alice",
+        );
+        assert_eq!(lines(&changes)[0].1.text, "Logged in as alice");
+        let changes = feed(&mut state, ":srv 903 alice :SASL authentication successful");
+        assert!(lines(&changes).is_empty());
+        let changes = feed(&mut state, ":srv 904 alice :SASL authentication failed");
+        assert_eq!(
+            lines(&changes)[0].1.text,
+            "Could not log in to your account: SASL authentication failed"
+        );
     }
 
     #[test]

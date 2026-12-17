@@ -234,6 +234,7 @@ impl IrcNetwork {
             ),
             messages_stored: count("SELECT count(*) AS n FROM history", vec![]),
             storage_bytes: sql.database_size() as u64,
+            ..Report::default()
         };
         Response::from_json(&report)
     }
@@ -382,6 +383,8 @@ fn config(env: &Env) -> Config {
             "Welcome to the Chat App network · Be kind · /join any #channel you like".into(),
         )],
         history_days: 90,
+        members_only: false,
+        member_host: String::new(),
     }
 }
 

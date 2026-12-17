@@ -6,6 +6,7 @@
 //! can save them; the server can then sleep between messages and be
 //! rebuilt from those records when it wakes.
 
+pub mod accounts;
 mod commands;
 pub mod history;
 pub mod state;
@@ -16,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use irc_proto::{Message, Source, Tag};
 use serde::{Deserialize, Serialize};
 
+pub use accounts::{Account, Accounts, NoAccounts};
 pub use history::{Entry, History, MemoryHistory, Ref, Selector};
 pub use state::{Ban, Cap, Channel, Conn, ConnId, Member};
 use text::{fold, iso_time};
@@ -38,6 +40,10 @@ const MAX_CLIENT_TAGS: usize = 4094;
 const CHANNEL_MEMORY_MS: i64 = 30 * 86_400_000;
 /// How often old history is deleted.
 const PRUNE_INTERVAL_MS: i64 = 3_600_000;
+/// A connection that fails to log in this many times is closed.
+const MAX_LOGIN_FAILURES: u8 = 3;
+/// Most sessions one account can have at once, each with its own nickname.
+const MAX_SESSIONS: usize = 9;
 
 /// What the operator decides about the network.
 #[derive(Debug, Clone)]
@@ -60,6 +66,11 @@ pub struct Config {
     pub permanent_channels: Vec<(String, String)>,
     /// How long channel history is kept.
     pub history_days: i64,
+    /// Only members can connect: clients log in to an account with SASL
+    /// PLAIN, or with `PASS account:key`.
+    pub members_only: bool,
+    /// Members' host, before their account name: `<member_host>/<account>`.
+    pub member_host: String,
 }
 
 /// Work for the runtime.
@@ -112,6 +123,24 @@ pub struct Report {
     /// Channel messages kept as history.
     pub messages_stored: u64,
     pub storage_bytes: u64,
+    /// Only members can connect.
+    #[serde(default)]
+    pub members_only: bool,
+    #[serde(default)]
+    pub members: Vec<MemberSummary>,
+}
+
+/// One member account, for the owner's dashboard.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberSummary {
+    pub name: String,
+    pub oper: bool,
+    /// Seconds since 1970.
+    pub created: i64,
+    /// Seconds since 1970 of the last login, if any.
+    pub last_login: Option<i64>,
+    /// Connections logged in right now.
+    pub sessions: usize,
 }
 
 /// A message on its way to several clients. Each client gets the tags its
@@ -196,6 +225,7 @@ pub struct Network {
     /// Folded name to channel.
     channels: BTreeMap<String, Channel>,
     history: Box<dyn History>,
+    accounts: Box<dyn Accounts>,
     actions: Vec<Action>,
     dirty_conns: BTreeSet<ConnId>,
     dirty_channels: BTreeSet<String>,
@@ -230,6 +260,7 @@ impl Network {
             nicks: HashMap::new(),
             channels: BTreeMap::new(),
             history,
+            accounts: Box::new(NoAccounts),
             actions: Vec::new(),
             dirty_conns: BTreeSet::new(),
             dirty_channels: BTreeSet::new(),
@@ -277,6 +308,66 @@ impl Network {
     /// Sets the per-instance part of message ids. Use a random value.
     pub fn set_salt(&mut self, salt: u32) {
         self.salt = salt;
+    }
+
+    /// Where member accounts are checked, for networks with members.
+    pub fn set_accounts(&mut self, accounts: Box<dyn Accounts>) {
+        self.accounts = accounts;
+    }
+
+    /// Whether the server offers a capability on this network.
+    fn offers(&self, cap: Cap) -> bool {
+        cap != Cap::Sasl || self.config.members_only
+    }
+
+    /// Logged-in connections per account.
+    pub fn sessions(&self) -> BTreeMap<String, usize> {
+        let mut sessions = BTreeMap::new();
+        for conn in self.conns.values() {
+            if let Some(account) = &conn.account {
+                *sessions.entry(account.clone()).or_insert(0) += 1;
+            }
+        }
+        sessions
+    }
+
+    /// Disconnects every session of an account, after the owner removed it
+    /// or gave it a new key.
+    pub fn drop_account(&mut self, name: &str, reason: &str, now: i64) {
+        self.now = now;
+        let ids: Vec<ConnId> = self
+            .conns
+            .values()
+            .filter(|c| c.account.as_deref() == Some(name))
+            .map(|c| c.id)
+            .collect();
+        for id in ids {
+            self.remove_conn(id, reason, true);
+        }
+    }
+
+    /// Gives or takes operator status from an account's sessions.
+    pub fn set_account_oper(&mut self, name: &str, oper: bool, now: i64) {
+        self.now = now;
+        let ids: Vec<ConnId> = self
+            .conns
+            .values()
+            .filter(|c| c.account.as_deref() == Some(name) && c.oper != oper)
+            .map(|c| c.id)
+            .collect();
+        for id in ids {
+            let Some(conn) = self.conns.get_mut(&id) else {
+                continue;
+            };
+            conn.oper = oper;
+            let conn = conn.clone();
+            self.dirty_conns.insert(id);
+            if conn.registered {
+                let change = if oper { "+o" } else { "-o" };
+                let mode = Self::user_msg(&conn, "MODE", vec![conn.nick.clone(), change.into()]);
+                self.send(id, &mode);
+            }
+        }
     }
 
     pub fn conn(&self, id: ConnId) -> Option<&Conn> {
@@ -464,6 +555,7 @@ impl Network {
             "USER" => self.cmd_user(id, &msg),
             "PING" => self.cmd_ping(id, &msg),
             "PONG" => {}
+            "AUTHENTICATE" => self.cmd_authenticate(id, &msg),
             "QUIT" => {
                 let reason = match msg.param(0) {
                     Some(text) if !text.is_empty() => {
@@ -649,6 +741,9 @@ impl Network {
             self.remove_conn(id, "Bad password", true);
             return;
         }
+        if self.config.members_only && !self.assign_member_nick(id) {
+            return;
+        }
         if let Some(conn) = self.conns.get_mut(&id) {
             conn.registered = true;
         }
@@ -659,6 +754,49 @@ impl Network {
             self.dirty_meta = true;
         }
         self.welcome(id);
+    }
+
+    /// On members-only networks a client registers once it has logged in,
+    /// with a nickname its account owns: the one it asked for if it may use
+    /// it, otherwise the account name, or `<account>_2` and so on when the
+    /// account is already connected. Returns whether registration goes on.
+    fn assign_member_nick(&mut self, id: ConnId) -> bool {
+        let Some(conn) = self.conns.get(&id).cloned() else {
+            return false;
+        };
+        let Some(account) = conn.account.clone() else {
+            self.fail(
+                id,
+                "*",
+                "ACCOUNT_REQUIRED",
+                &[],
+                "This network is for members. Log in with your account name and access key.",
+            );
+            self.remove_conn(id, "Members only", true);
+            return false;
+        };
+        let wanted = accounts::owns_nick(&account, &conn.nick).then(|| conn.nick.clone());
+        let fallbacks = std::iter::once(account.clone())
+            .chain((2..=MAX_SESSIONS).map(|n| format!("{account}_{n}")));
+        let free = wanted.into_iter().chain(fallbacks).find(|nick| {
+            self.nicks
+                .get(&fold(nick))
+                .is_none_or(|holder| *holder == id)
+        });
+        let Some(nick) = free else {
+            self.remove_conn(id, "Too many connections to this account", true);
+            return false;
+        };
+        if nick != conn.nick {
+            // Tell the client before the welcome, which names it too.
+            let change = Self::user_msg(&conn, "NICK", vec![nick.clone()]);
+            self.send(id, &change);
+        }
+        self.nicks.insert(fold(&nick), id);
+        if let Some(conn) = self.conns.get_mut(&id) {
+            conn.nick = nick;
+        }
+        true
     }
 
     fn welcome(&mut self, id: ConnId) {

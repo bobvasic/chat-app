@@ -406,9 +406,12 @@ impl App {
     }
 
     fn show_edit_network(&mut self) {
-        let Some(id) = self.current_network() else {
-            return;
-        };
+        if let Some(id) = self.current_network() {
+            self.edit_network(id);
+        }
+    }
+
+    fn edit_network(&mut self, id: NetworkId) {
         let Some(entry) = self.entry(id) else {
             return;
         };
@@ -442,13 +445,16 @@ impl App {
     }
 
     fn confirm_remove_network(&mut self) {
-        let Some(id) = self.current_network() else {
-            return;
-        };
+        if let Some(id) = self.current_network() {
+            self.confirm_remove(id);
+        }
+    }
+
+    fn confirm_remove(&mut self, id: NetworkId) {
         let name = self
             .state
             .network(id)
-            .map(|network| network.name.clone())
+            .map(|network| self.state.network_label(network))
             .unwrap_or_default();
         let weak = self.weak.clone();
         dialogs::confirm_remove(&self.w.window, &name, move || {
@@ -497,17 +503,18 @@ impl App {
                     }
                 }
                 Change::Status(network) => {
-                    if let Some(network) = self.state.network(network) {
-                        self.sidebar.refresh_network(network);
-                    }
+                    self.sidebar.refresh_network(&self.state, network);
                     if self.current_network() == Some(network) {
                         self.update_header();
                         self.update_entry();
                     }
                 }
                 Change::Nick(network) => {
+                    // Two networks with one name are told apart by nickname.
+                    self.sidebar.refresh_network(&self.state, network);
                     if self.current_network() == Some(network) {
                         self.update_entry();
+                        self.update_header();
                     }
                 }
                 Change::Notify {
@@ -525,6 +532,8 @@ impl App {
                 self.select_fallback();
             }
             self.update_view();
+            // Adding or removing a network can change how others are named.
+            self.update_header();
         }
         if users {
             self.refresh_users();
@@ -604,12 +613,12 @@ impl App {
         };
         let topic = buffer.topic.as_deref().map(format::strip);
         let (title, subtitle) = match buffer.kind {
-            BufferKind::Server => (network.name.clone(), network.status.describe()),
+            BufferKind::Server => (self.state.network_label(network), network.status.describe()),
             BufferKind::Channel if !buffer.joined => {
                 (buffer.name.clone(), "Not in this channel".to_string())
             }
             BufferKind::Channel => (buffer.name.clone(), topic.clone().unwrap_or_default()),
-            BufferKind::Query => (buffer.name.clone(), network.name.clone()),
+            BufferKind::Query => (buffer.name.clone(), self.state.network_label(network)),
         };
         self.w.title.set_title(&title);
         self.w.title.set_subtitle(&subtitle);
@@ -880,12 +889,51 @@ impl App {
             }
             self.forget_channel(network, &name);
         }
-        let next = self.sidebar.neighbor(id, -1).filter(|next| *next != id);
+        // Closing the open conversation moves to the one above it; closing
+        // another, from its menu, keeps the open one.
+        let next = (self.current == Some(id))
+            .then(|| self.sidebar.neighbor(id, -1))
+            .flatten()
+            .filter(|next| *next != id);
         let changes = self.state.close_buffer(id);
         self.apply(changes);
         if let Some(next) = next {
             self.select_buffer(next);
         }
+    }
+
+    // ----- row menus -----
+
+    /// The network a conversation belongs to.
+    fn network_of(&self, id: BufferId) -> Option<NetworkId> {
+        self.state.buffer(id).map(|(network, _)| network.id)
+    }
+
+    /// Opens the menu of the row at a point in the sidebar.
+    fn open_row_menu_at(&self, x: f64, y: f64) {
+        if let Some(id) = self.sidebar.id_at_y(y) {
+            self.open_row_menu(id, &gdk::Rectangle::new(x as i32, y as i32, 1, 1));
+        }
+    }
+
+    /// Opens the menu of the row with keyboard focus.
+    fn open_focused_row_menu(&self) -> bool {
+        match self.sidebar.focused() {
+            Some((id, area)) => {
+                self.open_row_menu(id, &area);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn open_row_menu(&self, id: BufferId, area: &gdk::Rectangle) {
+        let Some((network, buffer)) = self.state.buffer(id) else {
+            return;
+        };
+        let running = self.entry(network.id).is_some_and(NetworkEntry::running);
+        let menu = row_menu(id, buffer.kind, running);
+        self.sidebar.open_menu(&menu, area);
     }
 
     /// Joined channels are remembered for the next start.
@@ -1559,14 +1607,9 @@ fn build_widgets(
         .build();
     sidebar_header.pack_start(&add_button);
     sidebar_header.pack_end(&primary_button);
-    let sidebar_scroller = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .vexpand(true)
-        .child(&sidebar.list)
-        .build();
     let sidebar_view = adw::ToolbarView::new();
     sidebar_view.add_top_bar(&sidebar_header);
-    sidebar_view.set_content(Some(&sidebar_scroller));
+    sidebar_view.set_content(Some(&sidebar.widget));
     let sidebar_page = adw::NavigationPage::builder()
         .title(APP_NAME)
         .tag("sidebar")
@@ -1758,6 +1801,41 @@ fn connect_signals(shared: &Shared) {
             with_app(&weak, (), |app| app.w.split.set_show_content(true));
         });
     }
+    // Each row has a menu: right-click, press and hold, or the Menu key.
+    {
+        let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_SECONDARY);
+        let on_click = weak.clone();
+        click.connect_pressed(move |gesture, _, x, y| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            with_app(&on_click, (), |app| app.open_row_menu_at(x, y));
+        });
+        app.sidebar.list.add_controller(click);
+
+        let hold = gtk::GestureLongPress::new();
+        hold.set_touch_only(true);
+        let on_hold = weak.clone();
+        hold.connect_pressed(move |gesture, x, y| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            with_app(&on_hold, (), |app| app.open_row_menu_at(x, y));
+        });
+        app.sidebar.list.add_controller(hold);
+
+        let on_key = weak.clone();
+        let open = gtk::CallbackAction::new(move |_, _| {
+            if with_app(&on_key, false, |app| app.open_focused_row_menu()) {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        let keys = gtk::ShortcutController::new();
+        keys.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Shift>F10|Menu"),
+            Some(open),
+        ));
+        app.sidebar.list.add_controller(keys);
+    }
     {
         let weak = weak.clone();
         app.w
@@ -1897,6 +1975,46 @@ fn install_actions(shared: &Shared) {
     add("translate-selection", App::translate_selection);
     add("about", |app| dialogs::about(&app.w.window));
 
+    // The same, for the row a sidebar menu was opened on: the target is the
+    // row's conversation, so the open conversation stays as it is.
+    let add_for_row = |name: &str, run: fn(&mut App, BufferId)| {
+        let action = gio::SimpleAction::new(name, Some(glib::VariantTy::UINT64));
+        let weak = weak.clone();
+        action.connect_activate(move |_, parameter| {
+            if let Some(id) = parameter.and_then(glib::Variant::get::<u64>) {
+                with_app(&weak, (), |app| run(app, BufferId(id)));
+            }
+        });
+        window.add_action(&action);
+    };
+    add_for_row("row-connect", |app, id| {
+        if let Some(network) = app.network_of(id) {
+            app.connect(network);
+        }
+    });
+    add_for_row("row-disconnect", |app, id| {
+        if let Some(network) = app.network_of(id) {
+            app.disconnect(network, None);
+        }
+    });
+    add_for_row("row-reconnect", |app, id| {
+        if let Some(network) = app.network_of(id) {
+            app.reconnect(network);
+        }
+    });
+    add_for_row("row-edit-network", |app, id| {
+        if let Some(network) = app.network_of(id) {
+            app.edit_network(network);
+        }
+    });
+    add_for_row("row-remove-network", |app, id| {
+        if let Some(network) = app.network_of(id) {
+            app.confirm_remove(network);
+        }
+    });
+    add_for_row("row-clear", |app, id| app.chat.clear(id));
+    add_for_row("row-close", App::close_buffer);
+
     let quit = gio::SimpleAction::new("quit", None);
     {
         let application = application.clone();
@@ -1984,6 +2102,44 @@ fn conversation_menu(kind: Option<BufferKind>) -> gio::Menu {
         _ => {}
     }
     menu.append_section(None, &conversation);
+    menu
+}
+
+/// The menu of a sidebar row. A network's row has what applies to the
+/// network as it is now; a conversation's row has what applies to it.
+fn row_menu(id: BufferId, kind: BufferKind, running: bool) -> gio::Menu {
+    let target = id.0.to_variant();
+    let item = |label: &str, action: &str| {
+        let item = gio::MenuItem::new(Some(label), None);
+        item.set_action_and_target_value(Some(action), Some(&target));
+        item
+    };
+    let menu = gio::Menu::new();
+    match kind {
+        BufferKind::Server => {
+            let connection = gio::Menu::new();
+            if running {
+                connection.append_item(&item("_Disconnect", "win.row-disconnect"));
+                connection.append_item(&item("_Reconnect", "win.row-reconnect"));
+            } else {
+                connection.append_item(&item("_Connect", "win.row-connect"));
+            }
+            menu.append_section(None, &connection);
+            let network = gio::Menu::new();
+            network.append_item(&item("_Edit Network…", "win.row-edit-network"));
+            network.append_item(&item("Re_move Network…", "win.row-remove-network"));
+            menu.append_section(None, &network);
+        }
+        BufferKind::Channel | BufferKind::Query => {
+            let close = if kind == BufferKind::Channel {
+                "_Leave Channel"
+            } else {
+                "Close _Conversation"
+            };
+            menu.append_item(&item("C_lear Messages", "win.row-clear"));
+            menu.append_item(&item(close, "win.row-close"));
+        }
+    }
     menu
 }
 

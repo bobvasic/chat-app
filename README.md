@@ -48,6 +48,8 @@ With the cloud service set up (see below), press **Join the Chat App Network** o
 
 For any other network, press **Add a Network** (or <kbd>Ctrl</kbd>+<kbd>N</kbd>), enter the server address and a nickname, and list the channels you want to join. The address is a server name such as `irc.libera.chat`, or a full `wss://` address for servers you reach over WebSocket. If your nickname is registered, or the network is for members only, fill in the account name and password (for a private network, your access key) so Chat App logs you in when it connects.
 
+Right-click a network in the sidebar to connect, disconnect or reconnect it, edit it, or remove it from Chat App; right-click a channel or private conversation to clear its messages, leave or close it. These menus act on the row you click, whichever conversation is open. Two networks with the same name, like two accounts on one server, are told apart by nickname.
+
 ## Smart features
 
 The optional cloud service (see [`cloud/`](cloud/README.md)) hosts the Chat App network and private networks, and with it Chat App can also:
@@ -95,6 +97,7 @@ Type these in the message box. Anything else that starts with `/`, such as `/mot
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | Add a network |
 | <kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>Alt</kbd>+<kbd>↓</kbd> | Previous or next conversation (also <kbd>Ctrl</kbd>+<kbd>Page Up</kbd> / <kbd>Page Down</kbd>) |
 | <kbd>Ctrl</kbd>+<kbd>W</kbd> | Leave the channel or close the conversation |
+| <kbd>Menu</kbd> or <kbd>Shift</kbd>+<kbd>F10</kbd> | Open the menu of the network or conversation selected in the sidebar (also right-click, or press and hold) |
 | <kbd>Ctrl</kbd>+<kbd>L</kbd> | Jump to the message box |
 | <kbd>Tab</kbd> | Complete a nickname, channel or command |
 | <kbd>↑</kbd> / <kbd>↓</kbd> | Earlier and later lines you typed |

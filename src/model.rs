@@ -303,6 +303,21 @@ impl State {
         &self.networks
     }
 
+    /// How lists and dialogs name a network: its name, with the nickname
+    /// when another network has the same name, like two accounts on one
+    /// server.
+    pub fn network_label(&self, network: &Network) -> String {
+        let shared = self
+            .networks
+            .iter()
+            .any(|other| other.id != network.id && other.name == network.name);
+        if shared && !network.nick.is_empty() {
+            format!("{} · {}", network.name, network.nick)
+        } else {
+            network.name.clone()
+        }
+    }
+
     pub fn network(&self, id: NetworkId) -> Option<&Network> {
         self.networks.iter().find(|network| network.id == id)
     }
@@ -1710,6 +1725,20 @@ mod tests {
         assert_eq!(lines(&changes)[0].1.text, "There are 5 users");
         let changes = feed(&mut state, ":srv 004 alice srv v1 io biklmnostv bklov");
         assert!(lines(&changes).is_empty(), "004 repeats what 002 says");
+    }
+
+    #[test]
+    fn networks_with_the_same_name_are_told_apart_by_nickname() {
+        let mut state = State::default();
+        state.add_network(1, "irc.libera.chat", "bob");
+        state.add_network(2, "irc.libera.chat", "bobmainnet");
+        state.add_network(3, "RaptorLabs", "bob");
+        let label = |state: &State, id| state.network_label(state.network(id).unwrap());
+        assert_eq!(label(&state, 1), "irc.libera.chat · bob");
+        assert_eq!(label(&state, 2), "irc.libera.chat · bobmainnet");
+        assert_eq!(label(&state, 3), "RaptorLabs");
+        state.remove_network(2);
+        assert_eq!(label(&state, 1), "irc.libera.chat");
     }
 
     #[test]

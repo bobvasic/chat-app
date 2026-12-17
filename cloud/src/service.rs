@@ -10,6 +10,7 @@ use worker::{
 };
 
 use crate::ai::{self, ChatLine, Prompt};
+use crate::downloads::{self, Download};
 use crate::irc::Report;
 use crate::networks::{self, NetworkSpec};
 use crate::{MAX_BODY_BYTES, admin, auth, preview, store, valid_language};
@@ -101,7 +102,8 @@ fn private_stub(env: &Env, spec: &NetworkSpec) -> worker::Result<worker::Stub> {
 }
 
 /// A private network's own domain serves only its IRC address, its admin
-/// page and a page for browsers that says how to connect.
+/// page, a page for browsers that offers Chat App and says how to connect,
+/// and the Chat App downloads.
 async fn private_host(req: Request, env: &Env, spec: &NetworkSpec) -> worker::Result<Response> {
     let upgrade = req.headers().get("Upgrade")?.unwrap_or_default();
     if upgrade.eq_ignore_ascii_case("websocket") {
@@ -116,14 +118,24 @@ async fn private_host(req: Request, env: &Env, spec: &NetworkSpec) -> worker::Re
             }
         }
         (Method::Get | Method::Head, "/") => {
-            let mut page = Response::from_html(networks::landing_page(spec))?;
+            let user_agent = req.headers().get("User-Agent")?.unwrap_or_default();
+            let hint = req.headers().get("Sec-CH-UA-Platform")?;
+            let platform = downloads::platform(&user_agent, hint.as_deref());
+            let mut page = Response::from_html(networks::landing_page(spec, platform))?;
             let headers = page.headers_mut();
             headers.set(
                 "Content-Security-Policy",
                 "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
             )?;
             headers.set("Cache-Control", "public, max-age=300")?;
+            headers.set("Vary", "User-Agent, Sec-CH-UA-Platform")?;
             page
+        }
+        (method @ (Method::Get | Method::Head), path) if path.starts_with("/download/") => {
+            match downloads::find(&path["/download/".len()..]) {
+                Some(download) => release_file(download, method).await?,
+                None => Response::error("Not found", 404)?,
+            }
         }
         (Method::Get | Method::Head, "/robots.txt") => {
             Response::ok("User-agent: *\nDisallow: /\n")?
@@ -138,6 +150,35 @@ async fn private_host(req: Request, env: &Env, spec: &NetworkSpec) -> worker::Re
         headers.set("Cache-Control", "no-store")?;
     }
     Ok(response)
+}
+
+/// Passes the latest release's file through under the website's address.
+async fn release_file(download: Download, method: Method) -> worker::Result<Response> {
+    let url = format!("{}/{}", downloads::RELEASE_FILES, download.file);
+    let upstream = worker::Fetch::Request(Request::new(&url, method)?)
+        .send()
+        .await?;
+    if upstream.status_code() != 200 {
+        console_error!(
+            "{}",
+            json!({"event": "download_unavailable", "file": download.file, "status": upstream.status_code()})
+        );
+        return Response::error(
+            "This download isn't available right now. Please try again in a few minutes.",
+            503,
+        );
+    }
+    let headers = worker::Headers::new();
+    headers.set("Content-Type", "application/octet-stream")?;
+    headers.set(
+        "Content-Disposition",
+        &format!("attachment; filename=\"{}\"", download.file),
+    )?;
+    if let Some(length) = upstream.headers().get("Content-Length")? {
+        headers.set("Content-Length", &length)?;
+    }
+    headers.set("Cache-Control", "public, max-age=300")?;
+    Ok(Response::from_body(upstream.body().clone())?.with_headers(headers))
 }
 
 /// Hands an IRC client's WebSocket to a network.

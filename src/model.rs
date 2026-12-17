@@ -2,7 +2,7 @@
 //! them and the lines shown. It turns protocol messages into a list of
 //! [`Change`]s that the user interface applies.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use chrono::{DateTime, Local, TimeZone};
@@ -100,6 +100,9 @@ pub struct Line {
     pub from_self: bool,
     /// The line mentions us.
     pub highlight: bool,
+    /// Said before we joined: played back from the server's history. It
+    /// takes its place by time and is never counted as unread.
+    pub history: bool,
 }
 
 impl Line {
@@ -116,6 +119,7 @@ impl Line {
             text: text.into(),
             from_self: false,
             highlight: false,
+            history: false,
         }
     }
 }
@@ -152,7 +156,31 @@ pub struct Spoken {
     pub from_self: bool,
 }
 
+/// How a line is kept for summaries: plain text, actions marked with `*`.
+fn spoken_text(line: &Line) -> String {
+    let text = format::strip(&line.text);
+    if line.kind == LineKind::Action {
+        format!("* {text}")
+    } else {
+        text
+    }
+}
+
+/// Lines from history count as repeats of lines shown within this long.
+const REPEAT_WINDOW_SECONDS: i64 = 120;
+
 impl Buffer {
+    /// Whether the same person already said the same thing around then.
+    fn has_spoken(&self, line: &Line) -> bool {
+        let nick = line.nick.as_deref().unwrap_or_default();
+        let text = spoken_text(line);
+        self.history.iter().rev().take(HISTORY_LINES).any(|spoken| {
+            spoken.nick == nick
+                && spoken.text == text
+                && (spoken.time - line.time).num_seconds().abs() <= REPEAT_WINDOW_SECONDS
+        })
+    }
+
     fn new(id: BufferId, kind: BufferKind, name: &str) -> Self {
         Self {
             id,
@@ -212,6 +240,8 @@ pub struct Network {
     pub away: bool,
     buffers: Vec<Buffer>,
     pending_names: HashMap<String, Vec<User>>,
+    /// Open batches of chat history, by reference.
+    history_batches: HashSet<String>,
 }
 
 /// Something the user interface has to update.
@@ -310,6 +340,7 @@ impl State {
             away: false,
             buffers: vec![server],
             pending_names: HashMap::new(),
+            history_batches: HashSet::new(),
         });
         vec![Change::Layout(id)]
     }
@@ -565,9 +596,9 @@ impl Network {
         let network_name = self.name.clone();
         let buffer = &mut self.buffers[index];
         let visible = view.focused && view.active == Some(buffer.id);
-        let counts = line.kind.is_message() && !line.from_self;
+        let counts = line.kind.is_message() && !line.from_self && !line.history;
         let private = counts && buffer.kind == BufferKind::Query;
-        if !visible && (counts || line.highlight) {
+        if !visible && (counts || (line.highlight && !line.history)) {
             if counts {
                 buffer.unread += 1;
             }
@@ -576,7 +607,7 @@ impl Network {
             }
             out.push(Change::Activity(buffer.id));
         }
-        if !visible && !line.from_self && (line.highlight || private) {
+        if !visible && !line.from_self && !line.history && (line.highlight || private) {
             let who = line.nick.clone().unwrap_or_default();
             let title = match buffer.kind {
                 BufferKind::Channel => format!("{who} in {}", buffer.name),
@@ -600,18 +631,15 @@ impl Network {
             buffer.note_speaker(nick);
         }
         if line.kind.is_message() && buffer.kind != BufferKind::Server {
-            let text = format::strip(&line.text);
-            let text = if line.kind == LineKind::Action {
-                format!("* {text}")
-            } else {
-                text
-            };
-            buffer.history.push_back(Spoken {
+            let spoken = Spoken {
                 time: line.time,
                 nick: line.nick.clone().unwrap_or_default(),
-                text,
+                text: spoken_text(&line),
                 from_self: line.from_self,
-            });
+            };
+            // History arrives after newer lines; keep the record in time order.
+            let at = buffer.history.partition_point(|s| s.time <= spoken.time);
+            buffer.history.insert(at, spoken);
             if buffer.history.len() > HISTORY_LINES {
                 buffer.history.pop_front();
             }
@@ -627,7 +655,27 @@ impl Network {
         let nick = msg.source_nick().unwrap_or("");
         match msg.command.as_str() {
             "PING" | "PONG" | "CAP" | "AUTHENTICATE" | "CHGHOST" | "ACCOUNT" | "SETNAME"
-            | "BATCH" | "908" => {}
+            | "TAGMSG" | "908" => {}
+            "BATCH" => match msg.param(0) {
+                Some(open) if open.starts_with('+') && msg.param(1) == Some("chathistory") => {
+                    self.history_batches.insert(open[1..].to_string());
+                }
+                Some(close) if close.starts_with('-') => {
+                    self.history_batches.remove(&close[1..]);
+                }
+                _ => {}
+            },
+            // Standard replies; history requests that fail need no attention.
+            "FAIL" | "WARN" if msg.param(0) != Some("CHATHISTORY") => {
+                let kind = if msg.command == "FAIL" {
+                    LineKind::Error
+                } else {
+                    LineKind::Info
+                };
+                let text = msg.params.last().cloned().unwrap_or_default();
+                let index = self.reply_index(view);
+                self.push_line(index, Line::new(time, kind, None, text), view, out);
+            }
             "001" => {
                 if let Some(me) = msg.param(0)
                     && self.nick != me
@@ -1276,10 +1324,16 @@ impl Network {
             LineKind::Message
         };
         let mut body = text.to_string();
+        let history = msg
+            .tag("batch")
+            .is_some_and(|batch| self.history_batches.contains(batch));
         if let Some((command, args)) = ctcp::parse(text) {
             if command == "ACTION" && !notice {
                 kind = LineKind::Action;
                 body = args;
+            } else if history {
+                // Old requests and replies are of no interest now.
+                return;
             } else {
                 // Requests are answered automatically; replies are shown.
                 let (index, text) = if notice {
@@ -1328,12 +1382,17 @@ impl Network {
 
         let mut line = Line::new(time, kind, Some(nick), body);
         line.from_self = from_self;
+        line.history = history;
         line.highlight = !from_self
             && mentions(
                 &format::strip(&line.text),
                 &self.nick,
                 self.isupport.casemapping,
             );
+        // After a reconnect, history can repeat lines we already show.
+        if history && self.buffers[index].has_spoken(&line) {
+            return;
+        }
         self.push_line(index, line, view, out);
     }
 
@@ -1621,6 +1680,62 @@ mod tests {
         let changes = feed(&mut state, ":op!o@h KICK #rust dave :behave");
         assert_eq!(lines(&changes)[0].1.text, "dave was kicked by op (behave)");
         assert_eq!(nicks(&state, id), ["alice"]);
+    }
+
+    #[test]
+    fn history_lines_are_marked_and_never_count_as_unread() {
+        let mut state = state();
+        let id = joined(&mut state, "#rust");
+        feed(&mut state, ":srv BATCH +h1 chathistory #rust");
+        let changes = feed(
+            &mut state,
+            "@batch=h1;time=2026-12-17T07:00:00.000Z :bob!b@h PRIVMSG #rust :alice, are you there?",
+        );
+        let line = lines(&changes)[0].1;
+        assert!(line.history && line.highlight);
+        assert!(!changes.iter().any(|c| matches!(c, Change::Notify { .. })));
+        feed(
+            &mut state,
+            "@batch=h1;time=2026-12-17T07:01:00.000Z :bob!b@h PRIVMSG #rust :\u{1}VERSION\u{1}",
+        );
+        feed(&mut state, ":srv BATCH -h1");
+        let (_, buffer) = state.buffer(id).unwrap();
+        assert_eq!((buffer.unread, buffer.highlights), (0, 0));
+        assert_eq!(
+            buffer.history(10).count(),
+            1,
+            "old CTCP requests are skipped"
+        );
+
+        // After the batch, messages are live again.
+        let changes = feed(&mut state, ":bob!b@h PRIVMSG #rust :now live");
+        assert!(!lines(&changes)[0].1.history);
+    }
+
+    #[test]
+    fn history_skips_lines_already_shown() {
+        let mut state = state();
+        let id = joined(&mut state, "#rust");
+        feed(
+            &mut state,
+            "@time=2026-12-17T07:00:00.000Z :bob!b@h PRIVMSG #rust :first",
+        );
+        feed(&mut state, ":srv BATCH +h2 chathistory #rust");
+        let repeat = feed(
+            &mut state,
+            "@batch=h2;time=2026-12-17T07:00:00.500Z :bob!b@h PRIVMSG #rust :first",
+        );
+        assert!(lines(&repeat).is_empty());
+        let earlier = feed(
+            &mut state,
+            "@batch=h2;time=2026-12-17T06:59:00.000Z :carol!c@h PRIVMSG #rust :before that",
+        );
+        assert_eq!(lines(&earlier).len(), 1);
+        feed(&mut state, ":srv BATCH -h2");
+        // The record used for summaries stays in time order.
+        let (_, buffer) = state.buffer(id).unwrap();
+        let said: Vec<&str> = buffer.history(10).map(|s| s.text.as_str()).collect();
+        assert_eq!(said, ["before that", "first"]);
     }
 
     #[test]

@@ -3,12 +3,12 @@
 //! that follows new messages unless the user scrolled up.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use chat_app::irc::format::{self, Color, Style};
 use chat_app::model::{BufferId, Line, LineKind};
-use chrono::NaiveDate;
+use chrono::{DateTime, Local, NaiveDate};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 
@@ -28,6 +28,16 @@ const END_MARK: &str = "end";
 struct Text {
     buffer: gtk::TextBuffer,
     last_date: Option<NaiveDate>,
+    /// Every line, oldest first, so history can be slotted in by time.
+    blocks: VecDeque<Block>,
+}
+
+/// One line in a conversation, with the day heading that opens it, if any.
+struct Block {
+    time: DateTime<Local>,
+    /// Where the block starts: its day heading when it has one, else the line.
+    start: gtk::TextMark,
+    headed: bool,
 }
 
 struct Tags {
@@ -194,6 +204,9 @@ impl ChatView {
 
     pub fn clear(&mut self, id: BufferId) {
         if let Some(text) = self.texts.get_mut(&id) {
+            for block in text.blocks.drain(..) {
+                text.buffer.delete_mark(&block.start);
+            }
             text.buffer.set_text("");
             text.last_date = None;
         }
@@ -258,50 +271,119 @@ impl ChatView {
         ));
     }
 
+    /// Adds a line to a conversation: at the end, or for history from the
+    /// server, where its time puts it among the lines already there.
     pub fn append(&mut self, id: BufferId, line: &Line) {
         let buffer = self.text(id);
-        let date = line.time.date_naive();
-        let new_day = match self.texts.get_mut(&id) {
-            Some(text) if text.last_date != Some(date) => {
-                text.last_date = Some(date);
-                true
+        if !(line.history && self.insert_earlier(id, &buffer, line)) {
+            let date = line.time.date_naive();
+            let new_day = self
+                .texts
+                .get(&id)
+                .is_none_or(|text| text.last_date != Some(date));
+            let mut end = buffer.end_iter();
+            let start = buffer.create_mark(None, &end, true);
+            if new_day {
+                self.write_heading(&buffer, &mut end, line);
             }
-            _ => false,
-        };
-
-        let mut end = buffer.end_iter();
-        if new_day {
-            let label = line.time.format("%A, %-d %B %Y").to_string();
-            buffer.insert_with_tags(&mut end, &format!("{label}\n"), &[&self.tags.day]);
+            self.write_line(&buffer, &mut end, line);
+            if let Some(text) = self.texts.get_mut(&id) {
+                text.last_date = Some(date);
+                text.blocks.push_back(Block {
+                    time: line.time,
+                    start,
+                    headed: new_day,
+                });
+                trim(text);
+            }
         }
-        let start = end.offset();
+        if self.follow.get() && self.view.buffer() == buffer {
+            scroll_to_end(&self.view);
+        }
+    }
+
+    /// Writes a history line before the first line that is newer, keeping
+    /// day headings right. Returns false when it belongs at the end.
+    fn insert_earlier(&mut self, id: BufferId, buffer: &gtk::TextBuffer, line: &Line) -> bool {
+        let Some(text) = self.texts.get(&id) else {
+            return false;
+        };
+        let index = text.blocks.partition_point(|block| block.time <= line.time);
+        let Some(next) = text.blocks.get(index) else {
+            return false;
+        };
+        let date = line.time.date_naive();
+        let previous_date = index
+            .checked_sub(1)
+            .and_then(|i| text.blocks.get(i))
+            .map(|block| block.time.date_naive());
+        let next_mark = next.start.clone();
+        // A line from the day the next block opens goes under its heading,
+        // which then opens this line's block instead.
+        let take_heading = next.headed && next.time.date_naive() == date;
+        let headed = !take_heading && previous_date != Some(date);
+
+        let mut iter = buffer.iter_at_mark(&next_mark);
+        if take_heading {
+            iter.forward_line();
+        }
+        let start = buffer.create_mark(None, &iter, true);
+        if headed {
+            self.write_heading(buffer, &mut iter, line);
+        }
+        self.write_line(buffer, &mut iter, line);
+        // The next block now starts after what was written.
+        if take_heading {
+            buffer.move_mark(&start, &buffer.iter_at_mark(&next_mark));
+        }
+        buffer.move_mark(&next_mark, &iter);
+        if let Some(text) = self.texts.get_mut(&id) {
+            if take_heading {
+                text.blocks[index].headed = false;
+            }
+            text.blocks.insert(
+                index,
+                Block {
+                    time: line.time,
+                    start,
+                    headed: headed || take_heading,
+                },
+            );
+            trim(text);
+        }
+        true
+    }
+
+    fn write_heading(&self, buffer: &gtk::TextBuffer, iter: &mut gtk::TextIter, line: &Line) {
+        let label = line.time.format("%A, %-d %B %Y").to_string();
+        buffer.insert_with_tags(iter, &format!("{label}\n"), &[&self.tags.day]);
+    }
+
+    /// Writes one line at `iter`, leaving `iter` after it.
+    fn write_line(&mut self, buffer: &gtk::TextBuffer, iter: &mut gtk::TextIter, line: &Line) {
+        let start = iter.offset();
         buffer.insert_with_tags(
-            &mut end,
+            iter,
             &format!("{}\t", line.time.format("%H:%M")),
             &[&self.tags.time],
         );
-        self.insert_who(&buffer, &mut end, line);
-        buffer.insert(&mut end, "\t");
+        self.insert_who(buffer, iter, line);
+        buffer.insert(iter, "\t");
         let mut parts = line.text.split('\n');
-        self.insert_body(&buffer, &mut end, line, parts.next().unwrap_or_default());
+        self.insert_body(buffer, iter, line, parts.next().unwrap_or_default());
         for part in parts {
-            buffer.insert(&mut end, "\n\t\t");
-            self.insert_continuation(&buffer, &mut end, line, part);
+            buffer.insert(iter, "\n\t\t");
+            self.insert_continuation(buffer, iter, line, part);
         }
-        buffer.insert(&mut end, "\n");
+        buffer.insert(iter, "\n");
 
         let first = buffer.iter_at_offset(start);
-        let last = buffer.end_iter();
-        buffer.apply_tag(&self.tags.line, &first, &last);
+        buffer.apply_tag(&self.tags.line, &first, iter);
         if matches!(line.kind, LineKind::Join | LineKind::Part | LineKind::Quit) {
-            buffer.apply_tag(&self.tags.event_line, &first, &last);
+            buffer.apply_tag(&self.tags.event_line, &first, iter);
         }
         if line.highlight {
-            buffer.apply_tag(&self.tags.mention, &first, &last);
-        }
-        trim(&buffer);
-        if self.follow.get() && self.view.buffer() == buffer {
-            scroll_to_end(&self.view);
+            buffer.apply_tag(&self.tags.mention, &first, iter);
         }
     }
 
@@ -315,6 +397,7 @@ impl ChatView {
                 Text {
                     buffer,
                     last_date: None,
+                    blocks: VecDeque::new(),
                 }
             })
             .buffer
@@ -652,15 +735,26 @@ fn link_at(view: &gtk::TextView, link: &gtk::TextTag, x: f64, y: f64) -> Option<
     }
 }
 
-/// Drops the oldest lines once a conversation grows past the limit.
-fn trim(buffer: &gtk::TextBuffer) {
+/// Drops the oldest lines once a conversation grows past the limit, whole
+/// blocks at a time.
+fn trim(text: &mut Text) {
+    let buffer = &text.buffer;
     let count = buffer.line_count();
     if count <= MAX_LINES + TRIM_BATCH {
         return;
     }
+    let cut_line = count - MAX_LINES;
+    let keep = text
+        .blocks
+        .partition_point(|block| buffer.iter_at_mark(&block.start).line() < cut_line);
+    let Some(first_kept) = text.blocks.get(keep) else {
+        return;
+    };
     let mut start = buffer.start_iter();
-    if let Some(mut cut) = buffer.iter_at_line(count - MAX_LINES) {
-        buffer.delete(&mut start, &mut cut);
+    let mut cut = buffer.iter_at_mark(&first_kept.start);
+    buffer.delete(&mut start, &mut cut);
+    for block in text.blocks.drain(..keep) {
+        buffer.delete_mark(&block.start);
     }
 }
 

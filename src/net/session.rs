@@ -14,8 +14,14 @@ const WANTED_CAPS: &[&str] = &[
     "away-notify",
     "cap-notify",
     "chghost",
+    "batch",
+    "draft/chathistory",
     "sasl",
 ];
+/// Messages of history asked for when joining a channel for the first time...
+const HISTORY_ON_JOIN: &str = "50";
+/// ...and at most this many to fill the gap after a reconnect.
+const HISTORY_AFTER_RECONNECT: &str = "100";
 /// At most one CTCP reply per interval, so nobody can make us flood ourselves off.
 const CTCP_REPLY_INTERVAL: Duration = Duration::from_secs(2);
 /// Alternative nicknames tried while registering before giving up.
@@ -100,6 +106,9 @@ pub struct Session {
     pending_keys: BTreeMap<String, String>,
     casemapping: CaseMapping,
     last_ctcp_reply: Option<Instant>,
+    /// The server time of the newest message seen in each conversation, by
+    /// folded name, so history after a reconnect starts where we left off.
+    last_seen: BTreeMap<String, String>,
 }
 
 impl Session {
@@ -117,6 +126,7 @@ impl Session {
             pending_keys: BTreeMap::new(),
             casemapping: CaseMapping::default(),
             last_ctcp_reply: None,
+            last_seen: BTreeMap::new(),
         }
     }
 
@@ -238,6 +248,7 @@ impl Session {
                     && let Some(channel) = msg.param(0)
                 {
                     self.remember_channel(channel);
+                    self.request_history(channel, &mut out);
                 }
             }
             "PART" => {
@@ -255,10 +266,37 @@ impl Session {
                     self.forget_channel(channel);
                 }
             }
-            "PRIVMSG" => self.answer_ctcp(msg, now, &mut out),
+            "PRIVMSG" | "NOTICE" => {
+                if let (Some(target), Some(time)) = (msg.param(0), msg.tag("time")) {
+                    self.last_seen
+                        .insert(self.casemapping.fold(target), time.to_string());
+                }
+                // Requests inside a history batch were answered long ago.
+                if msg.command == "PRIVMSG" && msg.tag("batch").is_none() {
+                    self.answer_ctcp(msg, now, &mut out);
+                }
+            }
             _ => {}
         }
         out
+    }
+
+    /// Asks for what was said in `channel` while we were away: the latest
+    /// messages on a first join, the gap since the last message we saw after
+    /// a reconnect.
+    fn request_history(&self, channel: &str, out: &mut Output) {
+        if !self.enabled.contains("draft/chathistory") {
+            return;
+        }
+        let since = self.last_seen.get(&self.casemapping.fold(channel));
+        let (reference, limit) = match since {
+            Some(time) => (format!("timestamp={time}"), HISTORY_AFTER_RECONNECT),
+            None => ("*".to_string(), HISTORY_ON_JOIN),
+        };
+        out.send.push(Message::new(
+            "CHATHISTORY",
+            &["LATEST", channel, &reference, limit],
+        ));
     }
 
     fn sent_by_me(&self, msg: &Message) -> bool {
@@ -839,6 +877,67 @@ mod tests {
         handle(&mut session, ":srv CAP alice ACK :away-notify");
         handle(&mut session, ":srv CAP alice DEL :away-notify");
         assert!(!session.enabled_caps().any(|cap| cap == "away-notify"));
+    }
+
+    #[test]
+    fn asks_for_history_on_join_and_after_a_reconnect() {
+        let mut session = Session::new(registration());
+        session.start();
+        handle(
+            &mut session,
+            ":srv CAP * LS :batch draft/chathistory server-time",
+        );
+        handle(
+            &mut session,
+            ":srv CAP alice ACK :batch draft/chathistory server-time",
+        );
+        handle(&mut session, ":srv 001 alice :Welcome");
+        let out = handle(&mut session, ":alice!a@h JOIN #rust");
+        assert_eq!(wire(&out), ["CHATHISTORY LATEST #rust * 50"]);
+        handle(
+            &mut session,
+            "@time=2026-12-17T08:00:00.000Z :bob!b@h PRIVMSG #Rust :hi",
+        );
+        // The connection drops; the same session reconnects.
+        session.start();
+        handle(
+            &mut session,
+            ":srv CAP * LS :batch draft/chathistory server-time",
+        );
+        handle(
+            &mut session,
+            ":srv CAP alice ACK :batch draft/chathistory server-time",
+        );
+        handle(&mut session, ":srv 001 alice :Welcome");
+        let out = handle(&mut session, ":alice!a@h JOIN #rust");
+        assert_eq!(
+            wire(&out),
+            ["CHATHISTORY LATEST #rust timestamp=2026-12-17T08:00:00.000Z 100"]
+        );
+        // Others joining don't trigger anything.
+        assert!(wire(&handle(&mut session, ":bob!b@h JOIN #rust")).is_empty());
+    }
+
+    #[test]
+    fn needs_the_capability_for_history() {
+        let mut session = Session::new(registration());
+        session.start();
+        handle(&mut session, ":srv CAP * LS :server-time");
+        handle(&mut session, ":srv 001 alice :Welcome");
+        assert!(wire(&handle(&mut session, ":alice!a@h JOIN #rust")).is_empty());
+    }
+
+    #[test]
+    fn ignores_ctcp_requests_from_history() {
+        let mut session = Session::new(registration());
+        session.start();
+        let old = handle(
+            &mut session,
+            "@batch=h1;time=2026-12-17T08:00:00.000Z :bob!b@h PRIVMSG alice :\u{1}VERSION\u{1}",
+        );
+        assert!(old.send.is_empty());
+        let live = handle(&mut session, ":bob!b@h PRIVMSG alice :\u{1}VERSION\u{1}");
+        assert_eq!(live.send.len(), 1);
     }
 
     #[test]

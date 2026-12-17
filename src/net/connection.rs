@@ -1,16 +1,23 @@
-//! The connection task: TCP and TLS transport, line framing, flood control,
-//! keep-alive and reconnecting with back-off.
+//! The connection task: TCP, TLS and WebSocket transports, line framing,
+//! flood control, keep-alive and reconnecting with back-off.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, sleep, timeout};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::http::header::{HeaderValue, SEC_WEBSOCKET_PROTOCOL};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{self, Message as Frame};
 
 use super::session::{Registration, Session};
 use super::tls;
@@ -34,6 +41,9 @@ const BURST: f64 = 5.0;
 /// ...and then one more per second.
 const REFILL_PER_SECOND: f64 = 1.0;
 
+/// WebSocket subprotocols for IRC, in order of preference.
+const WEBSOCKET_PROTOCOLS: &str = "text.ircv3.net, binary.ircv3.net";
+
 /// Where to connect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerAddress {
@@ -41,14 +51,87 @@ pub struct ServerAddress {
     pub port: u16,
     pub tls: bool,
     pub accept_invalid_certs: bool,
+    /// For IRC over WebSocket, the path to open on the server, like `/irc`.
+    pub websocket: Option<String>,
+}
+
+impl ServerAddress {
+    /// Reads a WebSocket address: `wss://host[:port][/path]`, or `ws://…`
+    /// without encryption.
+    pub fn from_url(url: &str) -> Option<Self> {
+        let url = url.trim();
+        let (scheme, rest) = url.split_once("://")?;
+        let tls = match scheme.to_ascii_lowercase().as_str() {
+            "wss" => true,
+            "ws" => false,
+            _ => return None,
+        };
+        let (authority, path) = match rest.find(['/', '?', '#']) {
+            Some(index) => rest.split_at(index),
+            None => (rest, ""),
+        };
+        let path = path.split('#').next().unwrap_or_default();
+        let path = match path {
+            "" => "/".to_string(),
+            query if query.starts_with('?') => format!("/{query}"),
+            path => path.to_string(),
+        };
+        let default_port = if tls { 443 } else { 80 };
+        let (host, port) = match authority.strip_prefix('[') {
+            Some(bracketed) => {
+                let (host, after) = bracketed.split_once(']')?;
+                let port = match after.strip_prefix(':') {
+                    Some(port) => port.parse().ok()?,
+                    None if after.is_empty() => default_port,
+                    None => return None,
+                };
+                (host, port)
+            }
+            None => match authority.split_once(':') {
+                Some((host, port)) => (host, port.parse().ok()?),
+                None => (authority, default_port),
+            },
+        };
+        let usable = !host.is_empty()
+            && port != 0
+            && !authority.contains('@')
+            && !url.contains(char::is_whitespace);
+        usable.then(|| Self {
+            host: host.to_string(),
+            port,
+            tls,
+            accept_invalid_certs: false,
+            websocket: Some(path),
+        })
+    }
+
+    fn authority(&self, always_port: bool) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let default_port = match (&self.websocket, self.tls) {
+            (Some(_), true) => 443,
+            (Some(_), false) => 80,
+            (None, _) => 0,
+        };
+        if always_port || self.port != default_port {
+            format!("{host}:{}", self.port)
+        } else {
+            host
+        }
+    }
 }
 
 impl fmt::Display for ServerAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.host.contains(':') {
-            write!(f, "[{}]:{}", self.host, self.port)
-        } else {
-            write!(f, "{}:{}", self.host, self.port)
+        match &self.websocket {
+            Some(path) => {
+                let scheme = if self.tls { "wss" } else { "ws" };
+                write!(f, "{scheme}://{}{path}", self.authority(false))
+            }
+            None => f.write_str(&self.authority(true)),
         }
     }
 }
@@ -269,7 +352,194 @@ async fn run(
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
-async fn connect(address: &ServerAddress) -> io::Result<Box<dyn Stream>> {
+/// An open connection that carries IRC lines.
+enum Link {
+    /// TCP, with or without TLS: lines end in CR LF.
+    Stream {
+        reader: ReadHalf<Box<dyn Stream>>,
+        writer: WriteHalf<Box<dyn Stream>>,
+        inbox: LineBuffer,
+        chunk: Vec<u8>,
+    },
+    /// IRC over WebSocket: one line per message.
+    WebSocket {
+        socket: Box<WebSocketStream<Box<dyn Stream>>>,
+        binary: bool,
+    },
+}
+
+/// What arrived on a link.
+enum Received {
+    Lines(Vec<String>),
+    Closed,
+    Overlong,
+}
+
+impl Link {
+    fn stream(stream: Box<dyn Stream>) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self::Stream {
+            reader,
+            writer,
+            inbox: LineBuffer::default(),
+            chunk: vec![0u8; 8192],
+        }
+    }
+
+    /// Waits for the next lines. Safe to cancel: nothing received is lost.
+    async fn receive(&mut self) -> io::Result<Received> {
+        match self {
+            Self::Stream {
+                reader,
+                inbox,
+                chunk,
+                ..
+            } => loop {
+                let mut lines = Vec::new();
+                while let Some(line) = inbox.next_line() {
+                    lines.push(line);
+                }
+                if !lines.is_empty() {
+                    return Ok(Received::Lines(lines));
+                }
+                let count = reader.read(chunk).await?;
+                if count == 0 {
+                    return Ok(Received::Closed);
+                }
+                if !inbox.extend(&chunk[..count]) {
+                    return Ok(Received::Overlong);
+                }
+            },
+            Self::WebSocket { socket, .. } => loop {
+                let text = match socket.next().await {
+                    None | Some(Ok(Frame::Close(_))) => return Ok(Received::Closed),
+                    Some(Err(tungstenite::Error::Capacity(_))) => return Ok(Received::Overlong),
+                    Some(Err(err)) => return Err(websocket_error(err)),
+                    Some(Ok(Frame::Text(text))) => text.as_str().to_string(),
+                    Some(Ok(Frame::Binary(bytes))) => decode(&bytes),
+                    // Pings are answered by the WebSocket layer itself.
+                    Some(Ok(_)) => continue,
+                };
+                // One line per message, but tolerate servers that send several.
+                let lines: Vec<String> = text
+                    .split(['\r', '\n'])
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if !lines.is_empty() {
+                    return Ok(Received::Lines(lines));
+                }
+            },
+        }
+    }
+
+    /// Sends lines, without CR LF, and waits until they are on their way.
+    async fn send(&mut self, lines: Vec<String>) -> io::Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Stream { writer, .. } => {
+                for line in lines {
+                    with_timeout(writer.write_all(format!("{line}\r\n").as_bytes())).await?;
+                }
+                with_timeout(writer.flush()).await
+            }
+            Self::WebSocket { socket, binary } => {
+                for line in lines {
+                    let frame = if *binary {
+                        Frame::binary(line.into_bytes())
+                    } else {
+                        Frame::text(line)
+                    };
+                    with_timeout(async { socket.feed(frame).await.map_err(websocket_error) })
+                        .await?;
+                }
+                with_timeout(async { socket.flush().await.map_err(websocket_error) }).await
+            }
+        }
+    }
+
+    /// Sends QUIT and waits briefly for the server to close its side, so the
+    /// message is delivered before the connection goes away.
+    async fn quit(&mut self, reason: &str) {
+        let line = Message::new("QUIT", &[reason]).to_wire();
+        let _ = timeout(QUIT_TIMEOUT, async {
+            self.send(vec![line]).await?;
+            while let Ok(Received::Lines(_)) = self.receive().await {}
+            Ok::<(), io::Error>(())
+        })
+        .await;
+        match self {
+            Self::Stream { writer, .. } => {
+                let _ = timeout(QUIT_TIMEOUT, writer.shutdown()).await;
+            }
+            Self::WebSocket { socket, .. } => {
+                let _ = timeout(QUIT_TIMEOUT, WebSocketStream::close(socket.as_mut(), None)).await;
+            }
+        }
+    }
+}
+
+async fn connect(address: &ServerAddress) -> io::Result<Link> {
+    let Some(path) = &address.websocket else {
+        return Ok(Link::stream(open_stream(address).await?));
+    };
+    match websocket(open_stream(address).await?, address, path, true).await {
+        // Some servers don't take part in subprotocol negotiation.
+        Err(tungstenite::Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(_))) => {
+            websocket(open_stream(address).await?, address, path, false).await
+        }
+        result => result,
+    }
+    .map_err(websocket_error)
+}
+
+async fn websocket(
+    stream: Box<dyn Stream>,
+    address: &ServerAddress,
+    path: &str,
+    negotiate: bool,
+) -> Result<Link, tungstenite::Error> {
+    let scheme = if address.tls { "wss" } else { "ws" };
+    let mut request =
+        format!("{scheme}://{}{path}", address.authority(false)).into_client_request()?;
+    if negotiate {
+        request.headers_mut().insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(WEBSOCKET_PROTOCOLS),
+        );
+    }
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_LINE))
+        .max_frame_size(Some(MAX_LINE));
+    let (socket, response) =
+        tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await?;
+    let binary = response
+        .headers()
+        .get(SEC_WEBSOCKET_PROTOCOL)
+        .is_some_and(|protocol| protocol.as_bytes() == b"binary.ircv3.net");
+    Ok(Link::WebSocket {
+        socket: Box::new(socket),
+        binary,
+    })
+}
+
+fn websocket_error(err: tungstenite::Error) -> io::Error {
+    match err {
+        tungstenite::Error::Io(err) => err,
+        tungstenite::Error::Http(response) => io::Error::other(format!(
+            "the server refused the WebSocket connection (HTTP {})",
+            response.status().as_u16()
+        )),
+        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => {
+            io::Error::new(io::ErrorKind::ConnectionReset, "the connection closed")
+        }
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+async fn open_stream(address: &ServerAddress) -> io::Result<Box<dyn Stream>> {
     let tcp = TcpStream::connect((address.host.as_str(), address.port)).await?;
     let _ = tcp.set_nodelay(true);
     if !address.tls {
@@ -295,20 +565,17 @@ fn describe_connect_error(err: &io::Error) -> String {
     }
 }
 
-async fn drive<S: AsyncRead + AsyncWrite + Unpin + Send>(
-    stream: S,
+async fn drive(
+    mut link: Link,
     session: &mut Session,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     emit: &(impl Fn(NetEvent) + Sync),
     config: &ConnectionConfig,
 ) -> Outcome {
-    let (mut reader, mut writer) = tokio::io::split(stream);
     let mut queue = SendQueue::new(Instant::now());
     for msg in session.start() {
         queue.push_urgent(msg);
     }
-    let mut inbox = LineBuffer::default();
-    let mut chunk = vec![0u8; 8192];
     let mut last_activity = Instant::now();
     let mut ping_sent: Option<Instant> = None;
     let mut server_error: Option<String> = None;
@@ -316,26 +583,26 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin + Send>(
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
-        if let Err(err) = flush(&mut writer, &mut queue).await {
+        if let Err(err) = flush(&mut link, &mut queue).await {
             return Outcome::Lost(format!("Connection lost: {err}"));
         }
         tokio::select! {
-            read = reader.read(&mut chunk) => {
-                let count = match read {
-                    Ok(0) => {
+            received = link.receive() => {
+                let lines = match received {
+                    Ok(Received::Lines(lines)) => lines,
+                    Ok(Received::Closed) => {
                         return Outcome::Lost(
                             server_error.unwrap_or_else(|| "Connection closed by the server".into()),
                         );
                     }
-                    Ok(count) => count,
+                    Ok(Received::Overlong) => {
+                        return Outcome::Lost("The server sent an overlong line".into());
+                    }
                     Err(err) => return Outcome::Lost(format!("Connection lost: {err}")),
                 };
                 last_activity = Instant::now();
                 ping_sent = None;
-                if !inbox.extend(&chunk[..count]) {
-                    return Outcome::Lost("The server sent an overlong line".into());
-                }
-                while let Some(line) = inbox.next_line() {
+                for line in lines {
                     let Ok(msg) = Message::parse(&line) else {
                         continue;
                     };
@@ -368,15 +635,15 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 }
                 Some(Command::Quit(reason)) => {
                     let reason = reason.unwrap_or_else(|| config.quit_message.clone());
-                    quit(&mut reader, &mut writer, &reason).await;
+                    link.quit(&reason).await;
                     return Outcome::Quit;
                 }
                 Some(Command::Reconnect) => {
-                    quit(&mut reader, &mut writer, "Reconnecting").await;
+                    link.quit("Reconnecting").await;
                     return Outcome::Reconnect;
                 }
                 None => {
-                    quit(&mut reader, &mut writer, &config.quit_message).await;
+                    link.quit(&config.quit_message).await;
                     return Outcome::Quit;
                 }
             },
@@ -397,44 +664,20 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin + Send>(
     }
 }
 
-async fn flush<W: AsyncWrite + Unpin>(writer: &mut W, queue: &mut SendQueue) -> io::Result<()> {
-    let mut wrote = false;
+async fn flush(link: &mut Link, queue: &mut SendQueue) -> io::Result<()> {
+    let mut lines = Vec::new();
     while let Some(msg) = queue.pop(Instant::now()) {
-        let mut line = msg.to_wire();
+        let line = msg.to_wire();
         log::trace!(">> {}", redact(&msg, &line));
-        line.push_str("\r\n");
-        with_timeout(writer.write_all(line.as_bytes())).await?;
-        wrote = true;
+        lines.push(line);
     }
-    if wrote {
-        with_timeout(writer.flush()).await?;
-    }
-    Ok(())
+    link.send(lines).await
 }
 
 async fn with_timeout(io: impl Future<Output = io::Result<()>>) -> io::Result<()> {
     timeout(WRITE_TIMEOUT, io)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the server stopped reading"))?
-}
-
-/// Sends QUIT and waits briefly for the server to close its side, so the
-/// message is delivered before the socket goes away.
-async fn quit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    reader: &mut R,
-    writer: &mut W,
-    reason: &str,
-) {
-    let line = format!("{}\r\n", Message::new("QUIT", &[reason]).to_wire());
-    let _ = timeout(QUIT_TIMEOUT, async {
-        writer.write_all(line.as_bytes()).await?;
-        writer.flush().await?;
-        let mut sink = [0u8; 1024];
-        while reader.read(&mut sink).await? > 0 {}
-        Ok::<(), io::Error>(())
-    })
-    .await;
-    let _ = timeout(QUIT_TIMEOUT, writer.shutdown()).await;
 }
 
 /// Hides passwords from debug logs.
@@ -601,12 +844,51 @@ mod tests {
             port: 6697,
             tls: true,
             accept_invalid_certs: false,
+            websocket: None,
         };
         assert_eq!(address.to_string(), "irc.example.net:6697");
         let v6 = ServerAddress {
             host: "::1".into(),
-            ..address
+            ..address.clone()
         };
         assert_eq!(v6.to_string(), "[::1]:6697");
+        let websocket = ServerAddress {
+            port: 443,
+            websocket: Some("/irc".into()),
+            ..address
+        };
+        assert_eq!(websocket.to_string(), "wss://irc.example.net/irc");
+    }
+
+    #[test]
+    fn reads_websocket_addresses() {
+        let address = ServerAddress::from_url("wss://chat.example.org/irc").unwrap();
+        assert_eq!(address.host, "chat.example.org");
+        assert_eq!(address.port, 443);
+        assert!(address.tls);
+        assert_eq!(address.websocket.as_deref(), Some("/irc"));
+        assert_eq!(address.to_string(), "wss://chat.example.org/irc");
+
+        let local = ServerAddress::from_url(" WS://127.0.0.1:8080 ").unwrap();
+        assert_eq!((local.port, local.tls), (8080, false));
+        assert_eq!(local.websocket.as_deref(), Some("/"));
+        assert_eq!(local.to_string(), "ws://127.0.0.1:8080/");
+
+        let v6 = ServerAddress::from_url("wss://[::1]:4443/irc?x=1#top").unwrap();
+        assert_eq!((v6.host.as_str(), v6.port), ("::1", 4443));
+        assert_eq!(v6.websocket.as_deref(), Some("/irc?x=1"));
+        assert_eq!(v6.to_string(), "wss://[::1]:4443/irc?x=1");
+
+        for bad in [
+            "irc.example.net",
+            "https://example.org/irc",
+            "wss://",
+            "wss://host:port/irc",
+            "wss://user@host/irc",
+            "wss://host name/irc",
+            "wss://host:0/",
+        ] {
+            assert_eq!(ServerAddress::from_url(bad), None, "{bad}");
+        }
     }
 }

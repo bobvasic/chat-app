@@ -99,22 +99,35 @@ impl Default for NetworkConfig {
 }
 
 impl NetworkConfig {
-    /// The name shown in the sidebar: the chosen name, or else the address.
-    pub fn display_name(&self) -> &str {
+    /// The name shown in the sidebar: the chosen name, or else the server's name.
+    pub fn display_name(&self) -> String {
         let name = self.name.trim();
-        if name.is_empty() {
-            self.host.trim()
-        } else {
-            name
+        if !name.is_empty() {
+            return name.to_string();
+        }
+        match ServerAddress::from_url(&self.host) {
+            Some(address) => address.host,
+            None => self.host.trim().to_string(),
         }
     }
 
+    /// Whether the server is given as a WebSocket address (`wss://…`), which
+    /// sets the port and encryption itself.
+    pub fn is_websocket(&self) -> bool {
+        is_websocket_address(&self.host)
+    }
+
     pub fn address(&self) -> ServerAddress {
+        if let Some(mut address) = ServerAddress::from_url(&self.host) {
+            address.accept_invalid_certs = self.accept_invalid_certs;
+            return address;
+        }
         ServerAddress {
             host: self.host.trim().to_string(),
             port: self.port,
             tls: self.tls,
             accept_invalid_certs: self.accept_invalid_certs,
+            websocket: None,
         }
     }
 
@@ -156,6 +169,8 @@ impl NetworkConfig {
             Some("Enter the server address")
         } else if host.contains(char::is_whitespace) {
             Some("The server address can't contain spaces")
+        } else if self.is_websocket() && ServerAddress::from_url(host).is_none() {
+            Some("Enter a WebSocket address like wss://example.org/irc")
         } else if self.port == 0 {
             Some("Enter a port between 1 and 65535")
         } else if !is_valid_nick(self.nickname.trim()) {
@@ -164,6 +179,27 @@ impl NetworkConfig {
             None
         }
     }
+}
+
+/// Whether a server address is a WebSocket URL rather than a host name.
+pub fn is_websocket_address(host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    host.starts_with("wss://") || host.starts_with("ws://")
+}
+
+/// The Chat App network's address on a cloud service: `https://service`
+/// becomes `wss://service/irc`.
+pub fn network_address(cloud_url: &str) -> Option<String> {
+    let url = cloud_url.trim().trim_end_matches('/');
+    let (scheme, host) = url.split_once("://")?;
+    let scheme = match scheme.to_ascii_lowercase().as_str() {
+        "https" => "wss",
+        "http" => "ws",
+        _ => return None,
+    };
+    let host = host.split('/').next().unwrap_or_default();
+    (!host.is_empty() && !host.contains(char::is_whitespace))
+        .then(|| format!("{scheme}://{host}/irc"))
 }
 
 /// Whether a nickname follows the classic IRC rules.
@@ -307,6 +343,54 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn understands_websocket_addresses() {
+        let network = NetworkConfig {
+            host: "wss://chat.example.org/irc".into(),
+            port: 6667,
+            tls: false,
+            accept_invalid_certs: true,
+            nickname: "bob".into(),
+            ..NetworkConfig::default()
+        };
+        assert!(network.is_websocket());
+        assert_eq!(network.display_name(), "chat.example.org");
+        let address = network.address();
+        assert_eq!((address.port, address.tls), (443, true));
+        assert!(address.accept_invalid_certs);
+        assert_eq!(address.websocket.as_deref(), Some("/irc"));
+        assert_eq!(network.problem(), None);
+
+        let broken = NetworkConfig {
+            host: "wss://:99/irc".into(),
+            ..network.clone()
+        };
+        assert_eq!(
+            broken.problem(),
+            Some("Enter a WebSocket address like wss://example.org/irc")
+        );
+        let named = NetworkConfig {
+            name: "Chat App".into(),
+            ..network
+        };
+        assert_eq!(named.display_name(), "Chat App");
+    }
+
+    #[test]
+    fn finds_the_network_on_the_cloud_service() {
+        assert_eq!(
+            network_address("https://cloud.example.org/").as_deref(),
+            Some("wss://cloud.example.org/irc")
+        );
+        assert_eq!(
+            network_address("http://127.0.0.1:8787").as_deref(),
+            Some("ws://127.0.0.1:8787/irc")
+        );
+        assert_eq!(network_address(""), None);
+        assert_eq!(network_address("ftp://example.org"), None);
+        assert_eq!(network_address("https://"), None);
     }
 
     #[test]

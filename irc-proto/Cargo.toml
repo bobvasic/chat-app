@@ -1,0 +1,10 @@
+[package]
+name = "irc-proto"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "IRC message parsing and name comparison, shared by the Chat App client and server"
+license = "ISC"
+publish = false
+
+[dependencies]

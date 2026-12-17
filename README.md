@@ -29,8 +29,7 @@ Download Chat App from the [latest release](https://github.com/bobvasic/chat-app
 | Computer | File |
 | --- | --- |
 | Windows 10 or 11 | `ChatApp-Windows-Setup.exe` |
-| Mac with an Apple chip, macOS 15 or later | `ChatApp-Mac-Apple-Silicon.dmg` |
-| Mac with an Intel processor, macOS 15 or later | `ChatApp-Mac-Intel.dmg` |
+| Mac with an Apple chip (M1 or later), macOS 15 or later | `ChatApp-Mac-Apple-Silicon.dmg` |
 | Ubuntu 24.04+, Debian 13+, Linux Mint 22+ | `ChatApp-Linux-amd64.deb` |
 | Any other Linux | `ChatApp-Linux.flatpak` |
 

@@ -77,22 +77,12 @@ jobs:
             dist/screenshot-windows.png
           if-no-files-found: ignore
 
+  # Macs with an Apple chip. The libraries aren't published ready-built for
+  # Intel Macs any more, and building them all from source takes hours.
   mac:
-    name: Mac (${{ matrix.chip }})
-    runs-on: ${{ matrix.runner }}
+    name: Mac
+    runs-on: macos-15
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            chip: Apple chip
-            image: ChatApp-Mac-Apple-Silicon.dmg
-            artifact: mac-apple-silicon
-          - runner: macos-15-intel
-            chip: Intel
-            image: ChatApp-Mac-Intel.dmg
-            artifact: mac-intel
     steps:
       - uses: actions/checkout@v7
 
@@ -110,18 +100,18 @@ jobs:
         run: cargo build --release --locked
 
       - name: Make the app and its disk image
-        run: packaging/macos/bundle.sh "${{ matrix.image }}"
+        run: packaging/macos/bundle.sh ChatApp-Mac-Apple-Silicon.dmg
 
       - name: Install and open it
-        run: packaging/macos/smoke-test.sh "dist/${{ matrix.image }}" "dist/screenshot-${{ matrix.artifact }}.png"
+        run: packaging/macos/smoke-test.sh dist/ChatApp-Mac-Apple-Silicon.dmg dist/screenshot-mac.png
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ${{ matrix.artifact }}
+          name: mac
           path: |
-            dist/${{ matrix.image }}
-            dist/screenshot-${{ matrix.artifact }}.png
+            dist/ChatApp-Mac-Apple-Silicon.dmg
+            dist/screenshot-mac.png
           if-no-files-found: ignore
 
   deb:
@@ -236,6 +226,5 @@ jobs:
             --notes-file packaging/release-notes.md \
             dist/ChatApp-Windows-Setup.exe \
             dist/ChatApp-Mac-Apple-Silicon.dmg \
-            dist/ChatApp-Mac-Intel.dmg \
             dist/ChatApp-Linux-amd64.deb \
             dist/ChatApp-Linux.flatpak

@@ -3,8 +3,7 @@ Download the file for your computer:
 | Computer | File |
 | --- | --- |
 | Windows 10 or 11 | **ChatApp-Windows-Setup.exe** |
-| Mac with an Apple chip, macOS 15 or later | **ChatApp-Mac-Apple-Silicon.dmg** |
-| Mac with an Intel processor, macOS 15 or later | **ChatApp-Mac-Intel.dmg** |
+| Mac with an Apple chip (M1 or later), macOS 15 or later | **ChatApp-Mac-Apple-Silicon.dmg** |
 | Ubuntu 24.04 or later, Debian 13 or later, Linux Mint 22 or later | **ChatApp-Linux-amd64.deb** |
 | Any other Linux | **ChatApp-Linux.flatpak** |
 

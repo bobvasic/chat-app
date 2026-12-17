@@ -1,0 +1,39 @@
+{
+  "name": "chat-app-cloud",
+  "main": "build/worker/shim.mjs",
+  "compatibility_date": "2026-12-17",
+  "workers_dev": true,
+  // Only the deployed version is reachable; no public URLs for other versions.
+  "preview_urls": false,
+  "build": {
+    "command": "worker-build --release"
+  },
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "head_sampling_rate": 1 },
+    "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+  },
+  "ai": { "binding": "AI" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "chat-app-cloud",
+      "database_id": "ef62868a-512a-4a9d-9eae-e340527e255c",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "kv_namespaces": [
+    { "binding": "PREVIEWS", "id": "774d1f1e7e68408fb1435b9d137cd3b4" }
+  ],
+  // Per device: AI features and link previews each have their own budget.
+  "ratelimits": [
+    { "name": "AI_LIMIT", "namespace_id": "4101", "simple": { "limit": 30, "period": 60 } },
+    { "name": "PREVIEW_LIMIT", "namespace_id": "4102", "simple": { "limit": 60, "period": 60 } }
+  ],
+  "vars": {
+    "AI_MODEL": "@cf/google/gemma-4-26b-a4b-it",
+    "AI_FALLBACK_MODEL": "@cf/openai/gpt-oss-20b",
+    // Requests go through the account's default AI gateway: caching, logs and analytics.
+    "AI_GATEWAY": "default"
+  }
+}

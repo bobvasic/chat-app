@@ -149,24 +149,28 @@ jobs:
             dist/screenshot-linux-deb.png
           if-no-files-found: ignore
 
-  # Built on a plain runner with a fresh SDK: updating the SDK that a
-  # ready-made build container ships with can fail across file systems.
+  # In the ready-made build container, which carries a current build tool and
+  # the SDK. The SDK isn't updated there (that fails across the container's
+  # file systems); only the Rust extension it lacks is added.
   flatpak:
     name: Linux (any distribution)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install the build tools
+      - name: Add the Rust extension
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
-          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak info org.freedesktop.Sdk.Extension.rust-stable//26.08 > /dev/null 2>&1 \
+            || flatpak install -y --noninteractive flathub org.freedesktop.Sdk.Extension.rust-stable//26.08
 
       - name: Build the package
         run: |
-          flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --force-clean \
+          flatpak-builder --disable-rofiles-fuse --force-clean \
             --repo=dist/repo dist/build packaging/linux/io.github.bobvasic.ChatApp.yml
           flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
             dist/repo dist/ChatApp-Linux.flatpak io.github.bobvasic.ChatApp

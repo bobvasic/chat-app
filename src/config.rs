@@ -31,6 +31,14 @@ pub struct Preferences {
     pub window_width: i32,
     pub window_height: i32,
     pub window_maximized: bool,
+    /// Address of the cloud companion service; empty turns cloud features off.
+    pub cloud_url: String,
+    /// This computer's token for the cloud service.
+    pub cloud_token: String,
+    /// Language for summaries and translations, in words, like "English".
+    pub language: String,
+    /// Show what links point to, under the messages that contain them.
+    pub link_previews: bool,
 }
 
 impl Default for Preferences {
@@ -43,6 +51,10 @@ impl Default for Preferences {
             window_width: 1100,
             window_height: 720,
             window_maximized: false,
+            cloud_url: String::new(),
+            cloud_token: String::new(),
+            language: "English".to_string(),
+            link_previews: true,
         }
     }
 }

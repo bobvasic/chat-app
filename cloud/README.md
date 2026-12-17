@@ -1,7 +1,8 @@
 # Chat App Cloud
 
-The optional cloud service behind Chat App's smart features:
+The cloud service behind the Chat App network and Chat App's smart features:
 
+- **The Chat App network:** an IRC network at `wss://<service>/irc`, for Chat App and any client that speaks IRC over WebSocket.
 - **Catch-up summaries** of what you missed in a channel.
 - **Translation** of messages, keeping nicknames, links and code intact.
 - **An assistant** that answers questions, using the conversation for context when asked.
@@ -10,6 +11,27 @@ The optional cloud service behind Chat App's smart features:
 - **Owner dashboard** at `/admin`: requests, exact AI cost, speed, errors and devices for the last day, week and month.
 
 Every request is limited per device and recorded with its exact AI usage.
+
+## The network
+
+`GET /irc` with a WebSocket upgrade connects an IRC client. It follows the IRCv3
+WebSocket transport: the `text.ircv3.net` and `binary.ircv3.net` subprotocols, one IRC
+line per message. Anyone can connect; no device token is needed.
+
+- **Protocol:** registration with `CAP LS 302`, channels with modes `+biklmnstov`,
+  private messages, `WHO`, `WHOIS`, `LIST`, `AWAY`, `INVITE`, `KICK` and operators,
+  plus the IRCv3 capabilities `message-tags`, `server-time`, `echo-message`, `batch`,
+  `away-notify`, `extended-join`, `multi-prefix`, `userhost-in-names`, `invite-notify`,
+  `setname`, `cap-notify` and `draft/chathistory`.
+- **History:** channel messages are kept for 90 days. Members read them with
+  `CHATHISTORY`. Private messages are not stored.
+- **Channels** remember their topic, modes and bans for 30 days after the last person
+  leaves. `#chat-app` always exists and nobody owns it.
+- **Privacy:** hostmasks show a keyed hash instead of each visitor's address.
+- **Limits:** new connections per address per minute, five connections per address,
+  and flood control on every connection.
+- **Staying connected:** idle connections cost nothing and stay open, and the server
+  keeps everyone connected through most updates.
 
 ## API
 
@@ -28,9 +50,16 @@ Errors come back as `{"error": "…"}` with a matching status code.
 ## Development
 
 ```sh
-cargo test                                              # prompts, previews, tokens, dashboard
+cargo test                                              # network, prompts, previews, tokens, dashboard
 cargo clippy --target wasm32-unknown-unknown -- -D warnings
 ./deploy.sh                                             # migrations, then deploy
 ```
 
-The owner dashboard password is a secret named `ADMIN_PASSWORD`. Device tokens are created on the dashboard and shown once.
+Secrets:
+
+| Name | Purpose |
+| --- | --- |
+| `ADMIN_PASSWORD` | Owner dashboard password. Device tokens are created on the dashboard and shown once. |
+| `IRC_CLOAK_KEY` | Key for the hashes that hide visitors' addresses. Changing it changes every cloak. |
+| `IRC_OPER_PASSWORD` | Lets the owner become a network operator with `/oper admin <password>`. |
+| `IRC_PASSWORD` | Optional. When set, the network asks every client for this password. |

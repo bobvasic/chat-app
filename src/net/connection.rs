@@ -27,6 +27,10 @@ use crate::irc::Message;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// On WebSocket connections, send a WebSocket ping after this long without
+/// sending anything. Some networks drop connections that are quiet for a
+/// minute; the server's platform answers these pings itself, at no cost.
+pub const WEBSOCKET_KEEPALIVE: Duration = Duration::from_secs(25);
 /// Send our own PING after this much silence from the server...
 const IDLE_PING: Duration = Duration::from_secs(90);
 /// ...and give up on the connection if nothing arrives this long after it.
@@ -166,6 +170,9 @@ pub struct ConnectionConfig {
     pub registration: Registration,
     pub reconnect: ReconnectPolicy,
     pub quit_message: String,
+    /// How often a quiet WebSocket connection sends a ping; normally
+    /// `WEBSOCKET_KEEPALIVE`.
+    pub websocket_keepalive: Duration,
 }
 
 /// Requests from the user interface to the connection.
@@ -433,6 +440,26 @@ impl Link {
         }
     }
 
+    fn is_websocket(&self) -> bool {
+        matches!(self, Self::WebSocket { .. })
+    }
+
+    /// Sends a WebSocket ping, which keeps quiet connections open.
+    async fn keep_alive(&mut self) -> io::Result<()> {
+        match self {
+            Self::Stream { .. } => Ok(()),
+            Self::WebSocket { socket, .. } => {
+                with_timeout(async {
+                    socket
+                        .send(Frame::Ping(Default::default()))
+                        .await
+                        .map_err(websocket_error)
+                })
+                .await
+            }
+        }
+    }
+
     /// Sends lines, without CR LF, and waits until they are on their way.
     async fn send(&mut self, lines: Vec<String>) -> io::Result<()> {
         if lines.is_empty() {
@@ -577,14 +604,17 @@ async fn drive(
         queue.push_urgent(msg);
     }
     let mut last_activity = Instant::now();
+    let mut last_sent = Instant::now();
     let mut ping_sent: Option<Instant> = None;
     let mut server_error: Option<String> = None;
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
-        if let Err(err) = flush(&mut link, &mut queue).await {
-            return Outcome::Lost(format!("Connection lost: {err}"));
+        match flush(&mut link, &mut queue).await {
+            Ok(true) => last_sent = Instant::now(),
+            Ok(false) => {}
+            Err(err) => return Outcome::Lost(format!("Connection lost: {err}")),
         }
         tokio::select! {
             received = link.receive() => {
@@ -649,6 +679,14 @@ async fn drive(
             },
             _ = ticker.tick() => {
                 let now = Instant::now();
+                if link.is_websocket()
+                    && now.duration_since(last_sent) >= config.websocket_keepalive
+                {
+                    if let Err(err) = link.keep_alive().await {
+                        return Outcome::Lost(format!("Connection lost: {err}"));
+                    }
+                    last_sent = now;
+                }
                 match ping_sent {
                     Some(sent) if now.duration_since(sent) >= PING_TIMEOUT => {
                         return Outcome::Lost("Ping timeout".into());
@@ -664,14 +702,17 @@ async fn drive(
     }
 }
 
-async fn flush(link: &mut Link, queue: &mut SendQueue) -> io::Result<()> {
+/// Sends what flood control allows; returns whether anything went out.
+async fn flush(link: &mut Link, queue: &mut SendQueue) -> io::Result<bool> {
     let mut lines = Vec::new();
     while let Some(msg) = queue.pop(Instant::now()) {
         let line = msg.to_wire();
         log::trace!(">> {}", redact(&msg, &line));
         lines.push(line);
     }
-    link.send(lines).await
+    let sent = !lines.is_empty();
+    link.send(lines).await?;
+    Ok(sent)
 }
 
 async fn with_timeout(io: impl Future<Output = io::Result<()>>) -> io::Result<()> {

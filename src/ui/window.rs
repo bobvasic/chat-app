@@ -320,6 +320,7 @@ impl App {
             registration: entry.config.registration(),
             reconnect: ReconnectPolicy::default(),
             quit_message: APP_NAME.to_string(),
+            websocket_keepalive: net::WEBSOCKET_KEEPALIVE,
         };
         let (handle, task) = net::spawn(&self.runtime, id, config, self.events.clone());
         if let Some(entry) = self.networks.iter_mut().find(|entry| entry.id == id) {

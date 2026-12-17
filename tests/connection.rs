@@ -75,6 +75,7 @@ fn config(host: &str, port: u16, tls: bool, accept_invalid_certs: bool) -> Conne
             max: Duration::from_millis(100),
         },
         quit_message: "Testing".into(),
+        websocket_keepalive: Duration::from_secs(25),
     }
 }
 
@@ -490,5 +491,46 @@ async fn reports_refused_websocket_connections() {
         unreachable!()
     };
     assert!(reason.contains("HTTP 404"), "{reason}");
+    handle.quit(None);
+}
+
+#[tokio::test]
+async fn keeps_quiet_websocket_connections_alive() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as Frame;
+
+    let (listener, port) = listen().await;
+    let (events_tx, mut events) = unbounded_channel();
+    let mut settings = config("127.0.0.1", port, false, false);
+    settings.address.websocket = Some("/irc".into());
+    settings.websocket_keepalive = Duration::from_millis(300);
+    let (handle, _task) = spawn(&tokio::runtime::Handle::current(), 13, settings, events_tx);
+    let (stream, _) = listener.accept().await.unwrap();
+    let socket = tokio_tungstenite::accept_hdr_async(
+        stream,
+        |_: &tokio_tungstenite::tungstenite::handshake::server::Request,
+         mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+            response
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", "text.ircv3.net".parse().unwrap());
+            Ok(response)
+        },
+    )
+    .await
+    .unwrap();
+    let mut server = FakeWebSocketServer { socket };
+    server.expect("CAP LS 302").await;
+    server.expect("NICK tester").await;
+    server.expect("USER tester 0 * :Test User").await;
+    server.send(":irc.test 001 tester :Welcome").await;
+    server.expect("JOIN #test").await;
+    wait_for(&mut events, |e| matches!(e, NetEvent::Registered { .. })).await;
+    // With nothing to say, the client pings at the WebSocket level.
+    let frame = timeout(WAIT, server.socket.next())
+        .await
+        .expect("no keep-alive ping")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, Frame::Ping(_)), "{frame:?}");
     handle.quit(None);
 }

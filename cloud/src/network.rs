@@ -13,8 +13,9 @@ use serde::Deserialize;
 use serde_json::json;
 use wasm_bindgen::{JsCast, JsValue};
 use worker::{
-    Date, DurableObject, Env, Request, Response, Result, SqlStorage, SqlStorageValue, State,
-    WebSocket, WebSocketIncomingMessage, WebSocketPair, console_error, console_log, durable_object,
+    Date, DurableObject, Env, Method, Request, Response, Result, SqlStorage, SqlStorageValue,
+    State, WebSocket, WebSocketIncomingMessage, WebSocketPair, console_error, console_log,
+    durable_object,
 };
 
 use crate::irc::{self, Action, Channel, Config, Conn, ConnId, Entry, History, Network, Report};
@@ -93,10 +94,14 @@ impl DurableObject for IrcNetwork {
         }
     }
 
-    async fn fetch(&self, req: Request) -> Result<Response> {
+    async fn fetch(&self, mut req: Request) -> Result<Response> {
         match req.path().as_str() {
             "/irc" => self.accept(&req).await,
             "/report" => self.report(),
+            "/clear-history" if req.method() == Method::Post => {
+                let body: ClearHistory = req.json().await?;
+                self.clear_history(&body.channel)
+            }
             _ => Response::error("Not found", 404),
         }
     }
@@ -231,6 +236,29 @@ impl IrcNetwork {
             storage_bytes: sql.database_size() as u64,
         };
         Response::from_json(&report)
+    }
+
+    /// Deletes everything said in a channel, for the owner.
+    fn clear_history(&self, channel: &str) -> Result<Response> {
+        let channel = channel.trim();
+        if !irc::text::valid_channel(channel) {
+            return Response::error("That is not a channel name.", 400);
+        }
+        let key = irc::text::fold(channel);
+        let sql = self.state.storage().sql();
+        let removed = sql
+            .exec(
+                "SELECT count(*) AS n FROM history WHERE target = ?",
+                vec![key.clone().into()],
+            )?
+            .one::<CountRow>()?
+            .n;
+        sql.exec("DELETE FROM history WHERE target = ?", vec![key.into()])?;
+        console_log!(
+            "{}",
+            json!({"event": "irc_history_cleared", "channel": channel, "removed": removed})
+        );
+        Response::from_json(&json!({"removed": removed}))
     }
 
     /// The connection a socket belongs to, from the tag it was accepted with.
@@ -384,6 +412,11 @@ fn create_tables(sql: &SqlStorage) {
             log_error("irc_create_tables", &err);
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ClearHistory {
+    channel: String,
 }
 
 #[derive(Deserialize)]

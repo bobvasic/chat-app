@@ -132,26 +132,46 @@ fn network_section(network: Option<(&Report, &str)>) -> String {
     out.push_str("</div>");
     if report.channels.is_empty() {
         out.push_str("<p class=empty>No channels yet.</p>");
-        return out;
-    }
-    out.push_str("<table><tr><th>Channel</th><th>People</th><th>Topic</th></tr>");
-    for channel in report.channels.iter().take(25) {
-        let name = if channel.secret {
-            format!(
-                "{} <span class=muted>(secret)</span>",
+    } else {
+        out.push_str("<table><tr><th>Channel</th><th>People</th><th>Topic</th><th></th></tr>");
+        for channel in report.channels.iter().take(25) {
+            let name = if channel.secret {
+                format!(
+                    "{} <span class=muted>(secret)</span>",
+                    escape(&channel.name)
+                )
+            } else {
                 escape(&channel.name)
-            )
-        } else {
-            escape(&channel.name)
-        };
-        out.push_str(&format!(
-            "<tr><td>{name}</td><td>{}</td><td class=wrap>{}</td></tr>",
-            channel.users,
-            escape(&channel.topic)
-        ));
+            };
+            out.push_str(&format!(
+                "<tr><td>{name}</td><td>{}</td><td class=wrap>{}</td><td>{}</td></tr>",
+                channel.users,
+                escape(&channel.topic),
+                clear_history_form(&channel.name, false)
+            ));
+        }
+        out.push_str("</table>");
     }
-    out.push_str("</table>");
+    out.push_str(&clear_history_form("", true));
     out
+}
+
+/// A button that deletes a channel's history; with `ask`, a field for the
+/// channel name too, for channels that are empty now.
+fn clear_history_form(channel: &str, ask: bool) -> String {
+    let field = if ask {
+        "<input name=channel maxlength=50 placeholder=\"#channel\" required>".to_string()
+    } else {
+        format!(
+            "<input type=hidden name=channel value=\"{}\">",
+            escape(channel)
+        )
+    };
+    let class = if ask { "add" } else { "inline" };
+    format!(
+        "<form method=post action=\"/admin/network/clear-history\" class={class}>{field}\
+         <button class=danger>Clear history</button></form>"
+    )
 }
 
 /// The whole dashboard. `network` is the chat network's report and the
@@ -342,7 +362,7 @@ button{padding:7px 14px;border-radius:8px;border:0;background:var(--accent);colo
 button.danger{background:var(--bad)}
 .token{background:var(--card);border:2px solid var(--accent);border-radius:12px;padding:4px 16px 14px}
 .token code{display:block;font-size:15px;word-break:break-all;padding:10px;border-radius:8px;background:var(--bg)}
-.empty{color:var(--muted)}footer{margin-top:36px;font-size:13px}td.wrap{white-space:normal}
+.empty{color:var(--muted)}footer{margin-top:36px;font-size:13px}td.wrap{white-space:normal}form.inline button{padding:4px 10px;font-size:13px}
 @media (max-width:700px){table{display:block;overflow-x:auto}}
 ";
 
@@ -428,6 +448,8 @@ mod tests {
         assert!(html.contains("1234 kept as history · 56 KB"));
         assert!(html.contains("#rust <span class=muted>(secret)</span>"));
         assert!(html.contains("&lt;b&gt;crabs&lt;/b&gt;"));
+        assert!(html.contains("<input type=hidden name=channel value=\"#rust\">"));
+        assert!(html.contains("placeholder=\"#channel\""));
         assert_eq!(size(999), "999 B");
         assert_eq!(size(2_500_000), "2.5 MB");
     }

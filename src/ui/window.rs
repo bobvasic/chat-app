@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use chat_app::cloud::{CloudClient, CloudLine};
-use chat_app::config::{Config, NetworkConfig, Preferences};
+use chat_app::config::{Config, NetworkConfig, Preferences, network_address};
 use chat_app::input::{self, Action, Context, SayKind};
 use chat_app::irc::{Message, ctcp, format};
 use chat_app::model::{BufferId, BufferKind, Change, LineKind, State, Status};
@@ -31,6 +31,8 @@ const CLOUD_OFF: &str =
     "Cloud features are off. Add the service address and your device token in Preferences.";
 /// Link previews requested at once, at most.
 const MAX_PENDING_PREVIEWS: usize = 4;
+/// Where the Chat App network's newcomers meet.
+const LOBBY: &str = "#chat-app";
 /// Messages given as context to the assistant.
 const ASK_CONTEXT_LINES: usize = 30;
 
@@ -142,6 +144,8 @@ struct Widgets {
     entry: gtk::Entry,
     nick_button: gtk::Button,
     catch_up_button: gtk::Button,
+    welcome: adw::StatusPage,
+    join_button: gtk::Button,
     font_css: gtk::CssProvider,
 }
 
@@ -279,7 +283,7 @@ impl App {
         self.next_network += 1;
         let changes = self
             .state
-            .add_network(id, config.display_name(), config.nickname.trim());
+            .add_network(id, &config.display_name(), config.nickname.trim());
         self.networks.push(NetworkEntry {
             id,
             config,
@@ -1095,7 +1099,61 @@ impl App {
     fn update_cloud(&mut self) {
         let preferences = &self.config.preferences;
         self.cloud = CloudClient::new(&preferences.cloud_url, &preferences.cloud_token);
+        // The cloud service hosts the Chat App network.
+        let network = network_address(&preferences.cloud_url).is_some();
+        self.w.join_button.set_visible(network);
+        self.w.welcome.set_description(Some(if network {
+            "Join the Chat App network, or add any IRC network, to start chatting."
+        } else {
+            "Add an IRC network to start chatting."
+        }));
+        if let Some(action) = self
+            .w
+            .window
+            .lookup_action("join-network")
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_enabled(network);
+        }
         self.update_header();
+    }
+
+    /// Adds the network hosted by the cloud service, or goes to it when it is
+    /// already there, and opens its lobby.
+    fn join_chat_app_network(&mut self) {
+        let Some(address) = network_address(&self.config.preferences.cloud_url) else {
+            self.toast("Set the cloud service address in Preferences first");
+            return;
+        };
+        let existing = self
+            .networks
+            .iter()
+            .find(|entry| entry.config.host.trim().eq_ignore_ascii_case(&address))
+            .map(|entry| entry.id);
+        let id = match existing {
+            Some(id) => {
+                if let Some(server) = self.state.network(id).map(|n| n.server_buffer().id) {
+                    self.select_buffer(server);
+                    self.w.split.set_show_content(true);
+                }
+                self.connect(id);
+                id
+            }
+            None => {
+                self.add_network(NetworkConfig {
+                    name: "Chat App".to_string(),
+                    host: address,
+                    nickname: default_nick(),
+                    channels: vec![LOBBY.to_string()],
+                    ..NetworkConfig::default()
+                });
+                match self.networks.last() {
+                    Some(entry) => entry.id,
+                    None => return,
+                }
+            }
+        };
+        self.focus_on_join.insert((id, LOBBY.to_string()));
     }
 
     /// The cloud client, or an explanation in `buffer` when it is not set up.
@@ -1476,6 +1534,7 @@ fn build_widgets(
     let primary_menu = gio::Menu::new();
     let section = gio::Menu::new();
     section.append(Some("_Add Network…"), Some("win.add-network"));
+    section.append(Some("_Join the Chat App Network"), Some("win.join-network"));
     primary_menu.append_section(None, &section);
     let section = gio::Menu::new();
     section.append(Some("_Preferences"), Some("win.preferences"));
@@ -1578,18 +1637,31 @@ fn build_widgets(
     chat_view.add_bottom_bar(&input_bar);
 
     // Shown until the first network is added.
+    let join_button = gtk::Button::builder()
+        .label("_Join the Chat App Network")
+        .use_underline(true)
+        .css_classes(["pill", "suggested-action"])
+        .action_name("win.join-network")
+        .visible(false)
+        .build();
     let welcome_button = gtk::Button::builder()
         .label("_Add a Network")
         .use_underline(true)
-        .halign(gtk::Align::Center)
-        .css_classes(["pill", "suggested-action"])
+        .css_classes(["pill"])
         .action_name("win.add-network")
         .build();
+    let welcome_buttons = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .halign(gtk::Align::Center)
+        .build();
+    welcome_buttons.append(&join_button);
+    welcome_buttons.append(&welcome_button);
     let welcome = adw::StatusPage::builder()
         .icon_name(APP_ID)
         .title("Welcome to Chat App")
         .description("Add an IRC network to start chatting.")
-        .child(&welcome_button)
+        .child(&welcome_buttons)
         .build();
     let welcome_view = adw::ToolbarView::new();
     welcome_view.add_top_bar(&adw::HeaderBar::new());
@@ -1656,6 +1728,8 @@ fn build_widgets(
         entry,
         nick_button,
         catch_up_button,
+        welcome,
+        join_button,
         font_css,
     }
 }
@@ -1780,6 +1854,7 @@ fn install_actions(shared: &Shared) {
         window.add_action(&action);
     };
     add("add-network", App::show_add_network);
+    add("join-network", App::join_chat_app_network);
     add("edit-network", App::show_edit_network);
     add("remove-network", App::confirm_remove_network);
     add("connect-network", |app| {

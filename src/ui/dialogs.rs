@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use chat_app::config::{NetworkConfig, Preferences, parse_channel_list};
+use chat_app::config::{NetworkConfig, Preferences, is_websocket_address, parse_channel_list};
 use chat_app::{APP_ID, APP_NAME, VERSION};
 use gtk::pango;
 
@@ -84,10 +84,28 @@ pub fn network(
         channels: entry_row("Channels", &config.channels.join(", ")),
         autoconnect: switch_row("Connect at startup", "", config.autoconnect),
     });
-    form.tls
-        .bind_property("active", &form.accept_invalid_certs, "sensitive")
-        .sync_create()
-        .build();
+    // A WebSocket address (wss://…) sets the port and encryption itself.
+    let update_rows = {
+        let form = form.clone();
+        move || {
+            let host = form.host.text();
+            let websocket = is_websocket_address(&host);
+            let encrypted = if websocket {
+                host.trim().to_ascii_lowercase().starts_with("wss://")
+            } else {
+                form.tls.is_active()
+            };
+            form.port.set_sensitive(!websocket);
+            form.tls.set_sensitive(!websocket);
+            form.accept_invalid_certs.set_sensitive(encrypted);
+        }
+    };
+    update_rows();
+    {
+        let update_rows = update_rows.clone();
+        form.host.connect_changed(move |_| update_rows());
+    }
+    form.tls.connect_active_notify(move |_| update_rows());
     // Switching encryption also switches the usual port, unless it was changed.
     {
         let port = form.port.clone();
@@ -104,7 +122,7 @@ pub fn network(
     let page = adw::PreferencesPage::new();
     page.add(&group(
         "Server",
-        None,
+        Some("A server name like irc.libera.chat, or for servers you reach over WebSocket, a full address like wss://example.org/irc"),
         &[
             form.host.upcast_ref(),
             form.port.upcast_ref(),

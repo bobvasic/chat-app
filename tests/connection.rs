@@ -60,6 +60,7 @@ fn config(host: &str, port: u16, tls: bool, accept_invalid_certs: bool) -> Conne
             port,
             tls,
             accept_invalid_certs,
+            websocket: None,
         },
         registration: Registration {
             nick: "tester".into(),
@@ -374,4 +375,120 @@ async fn accepts_self_signed_certificates_when_allowed() {
     server.expect("QUIT Testing").await;
     drop(server);
     timeout(WAIT, task).await.unwrap().unwrap();
+}
+
+/// The server end of a WebSocket connection: one IRC line per message.
+struct FakeWebSocketServer {
+    socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+}
+
+impl FakeWebSocketServer {
+    async fn expect(&mut self, wanted: &str) {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as Frame;
+        loop {
+            let frame = timeout(WAIT, self.socket.next())
+                .await
+                .expect("timed out waiting for the client")
+                .expect("the client closed the connection")
+                .expect("could not read from the client");
+            match frame {
+                Frame::Text(text) => {
+                    assert_eq!(text.as_str(), wanted);
+                    return;
+                }
+                Frame::Ping(_) | Frame::Pong(_) => continue,
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    async fn send(&mut self, line: &str) {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Frame;
+        self.socket
+            .send(Frame::text(line))
+            .await
+            .expect("could not write to the client");
+    }
+}
+
+#[tokio::test]
+async fn speaks_irc_over_websocket() {
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    let (listener, port) = listen().await;
+    let (events_tx, mut events) = unbounded_channel();
+    let mut settings = config("127.0.0.1", port, false, false);
+    settings.address.websocket = Some("/irc".into());
+    let (handle, task) = spawn(&tokio::runtime::Handle::current(), 11, settings, events_tx);
+    let connecting = wait_for(&mut events, |e| matches!(e, NetEvent::Connecting { .. })).await;
+    assert_eq!(
+        connecting,
+        NetEvent::Connecting {
+            address: format!("ws://127.0.0.1:{port}/irc"),
+            attempt: 1
+        }
+    );
+    let (stream, _) = listener.accept().await.unwrap();
+    let socket =
+        tokio_tungstenite::accept_hdr_async(stream, |request: &Request, mut response: Response| {
+            assert_eq!(request.uri().path(), "/irc");
+            let offered = request.headers().get("Sec-WebSocket-Protocol").unwrap();
+            assert_eq!(offered, "text.ircv3.net, binary.ircv3.net");
+            response
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", "text.ircv3.net".parse().unwrap());
+            Ok(response)
+        })
+        .await
+        .unwrap();
+    let mut server = FakeWebSocketServer { socket };
+
+    server.expect("CAP LS 302").await;
+    server.expect("NICK tester").await;
+    server.expect("USER tester 0 * :Test User").await;
+    server.send(":irc.test CAP * LS :server-time").await;
+    server.expect("CAP REQ server-time").await;
+    server.send(":irc.test CAP tester ACK :server-time").await;
+    server.expect("CAP END").await;
+    server.send(":irc.test 001 tester :Welcome").await;
+    server.expect("JOIN #test").await;
+    wait_for(&mut events, |e| matches!(e, NetEvent::Registered { .. })).await;
+
+    // Several lines in one message are tolerated.
+    server.send("PING :one\r\nPING :two").await;
+    server.expect("PONG one").await;
+    server.expect("PONG two").await;
+
+    assert!(handle.send(Message::privmsg("#test", "hello over websocket")));
+    server.expect("PRIVMSG #test :hello over websocket").await;
+
+    handle.quit(None);
+    server.expect("QUIT Testing").await;
+    drop(server);
+    timeout(WAIT, task).await.unwrap().unwrap();
+    wait_for(&mut events, is_final).await;
+}
+
+#[tokio::test]
+async fn reports_refused_websocket_connections() {
+    let (listener, port) = listen().await;
+    let (events_tx, mut events) = unbounded_channel();
+    let mut settings = config("127.0.0.1", port, false, false);
+    settings.address.websocket = Some("/irc".into());
+    let (handle, _task) = spawn(&tokio::runtime::Handle::current(), 12, settings, events_tx);
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut request = vec![0u8; 2048];
+    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+    stream
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    let lost = wait_for(&mut events, |e| matches!(e, NetEvent::Disconnected { .. })).await;
+    let NetEvent::Disconnected { reason, .. } = lost else {
+        unreachable!()
+    };
+    assert!(reason.contains("HTTP 404"), "{reason}");
+    handle.quit(None);
 }

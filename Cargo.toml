@@ -23,8 +23,10 @@ pango = { version = "0.22", features = ["v1_50"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 env_logger = "0.11"
 log = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "query", "rustls"] }
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = "0.26"
 toml = "1"

@@ -5,3 +5,6 @@
 /cloud/.wrangler
 .claude/settings.local.json
 *.swp
+
+# Local secrets for the cloud service; never committed.
+/cloud/PRIVATE-NOTES.md

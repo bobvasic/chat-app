@@ -53,3 +53,32 @@ jobs:
         with:
           name: chat-app-linux-x86_64
           path: target/release/chat-app
+
+  cloud:
+    name: Cloud service
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: cloud
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up the toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+          rustup default stable
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            cloud/target
+          key: cloud-${{ runner.os }}-${{ hashFiles('cloud/Cargo.lock') }}
+          restore-keys: cloud-${{ runner.os }}-
+
+      - run: cargo fmt --all --check
+      - run: cargo test --locked
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown --locked -- -D warnings

@@ -1,0 +1,512 @@
+//! Request handling for the Workers runtime.
+
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use wasm_bindgen::{JsCast, JsValue};
+use worker::{
+    Context, D1Database, Date, Env, FormEntry, Method, Request, Response, console_error,
+    console_log, event,
+};
+
+use crate::ai::{self, ChatLine, Prompt};
+use crate::{MAX_BODY_BYTES, admin, auth, preview, store, valid_language};
+
+/// An error answered to the client as `{"error": "…"}`.
+struct ApiError {
+    status: u16,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: u16, message: &str) -> Self {
+        Self {
+            status,
+            message: message.to_string(),
+        }
+    }
+}
+
+impl From<worker::Error> for ApiError {
+    fn from(err: worker::Error) -> Self {
+        console_error!(
+            "{}",
+            json!({"event": "internal_error", "error": err.to_string()})
+        );
+        Self::new(500, "Something went wrong. Please try again.")
+    }
+}
+
+impl From<worker::KvError> for ApiError {
+    fn from(err: worker::KvError) -> Self {
+        Self::from(worker::Error::from(err))
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+fn now_seconds() -> i64 {
+    (Date::now().as_millis() / 1000) as i64
+}
+
+fn now_millis() -> u64 {
+    Date::now().as_millis()
+}
+
+#[event(fetch)]
+async fn fetch(req: Request, env: Env, ctx: Context) -> worker::Result<Response> {
+    let path = req.path();
+    let method = req.method();
+    let result = if path == "/admin" || path.starts_with("/admin/") {
+        admin_route(req, &env, method, &path).await
+    } else {
+        api_route(req, &env, &ctx, method, &path).await
+    };
+    let mut response = match result {
+        Ok(response) => response,
+        Err(err) => Response::from_json(&json!({"error": err.message}))?.with_status(err.status),
+    };
+    let headers = response.headers_mut();
+    headers.set("X-Content-Type-Options", "nosniff")?;
+    headers.set("Referrer-Policy", "no-referrer")?;
+    headers.set("Cache-Control", "no-store")?;
+    Ok(response)
+}
+
+async fn api_route(
+    req: Request,
+    env: &Env,
+    ctx: &Context,
+    method: Method,
+    path: &str,
+) -> ApiResult<Response> {
+    match (method, path) {
+        (Method::Get, "/" | "/v1/health") => Ok(Response::from_json(
+            &json!({"ok": true, "version": crate::VERSION}),
+        )?),
+        (Method::Get, "/v1/me") => {
+            let device = authenticate(&req, env, ctx).await?;
+            Ok(Response::from_json(&json!({"device": device.name}))?)
+        }
+        (Method::Post, "/v1/summarize") => ai_feature(req, env, ctx, "summarize").await,
+        (Method::Post, "/v1/translate") => ai_feature(req, env, ctx, "translate").await,
+        (Method::Post, "/v1/ask") => ai_feature(req, env, ctx, "ask").await,
+        (Method::Get, "/v1/preview") => link_preview(req, env, ctx).await,
+        _ => Err(ApiError::new(404, "Not found")),
+    }
+}
+
+async fn authenticate(req: &Request, env: &Env, ctx: &Context) -> ApiResult<store::Device> {
+    let header = req.headers().get("Authorization")?;
+    let token = auth::bearer(header.as_deref()).ok_or_else(|| {
+        ApiError::new(
+            401,
+            "A device token is required. Add one in Chat App's preferences.",
+        )
+    })?;
+    let db = env.d1("DB")?;
+    let device = store::device_for_token(&db, &auth::sha256_hex(token))
+        .await?
+        .ok_or_else(|| ApiError::new(401, "This device token is not valid or was revoked."))?;
+    let (id, now) = (device.id, now_seconds());
+    ctx.wait_until(async move {
+        if let Err(err) = store::touch_device(&db, id, now).await {
+            console_error!(
+                "{}",
+                json!({"event": "touch_failed", "error": err.to_string()})
+            );
+        }
+    });
+    Ok(device)
+}
+
+async fn check_rate(env: &Env, binding: &str, device: &store::Device) -> ApiResult<()> {
+    let outcome = env
+        .rate_limiter(binding)?
+        .limit(device.id.to_string())
+        .await?;
+    if outcome.success {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            429,
+            "Too many requests. Wait a minute and try again.",
+        ))
+    }
+}
+
+/// Reads at most `MAX_BODY_BYTES` of the body.
+async fn read_body(req: &mut Request) -> ApiResult<Vec<u8>> {
+    let too_large = || ApiError::new(413, "The request is too large.");
+    let declared = req
+        .headers()
+        .get("Content-Length")?
+        .and_then(|value| value.parse::<usize>().ok());
+    if declared.is_some_and(|length| length > MAX_BODY_BYTES) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    let mut stream = req.stream()?;
+    while let Some(chunk) = stream.next().await {
+        body.extend_from_slice(&chunk?);
+        if body.len() > MAX_BODY_BYTES {
+            return Err(too_large());
+        }
+    }
+    Ok(body)
+}
+
+fn parse<T: for<'de> Deserialize<'de>>(body: &[u8]) -> ApiResult<T> {
+    serde_json::from_slice(body).map_err(|_| ApiError::new(400, "The request is not valid."))
+}
+
+#[derive(Deserialize)]
+struct SummarizeRequest {
+    #[serde(default)]
+    conversation: String,
+    lines: Vec<ChatLine>,
+    #[serde(default)]
+    nick: String,
+    #[serde(default)]
+    language: String,
+}
+
+#[derive(Deserialize)]
+struct TranslateRequest {
+    text: String,
+    #[serde(default)]
+    target: String,
+}
+
+#[derive(Deserialize)]
+struct AskRequest {
+    question: String,
+    #[serde(default)]
+    conversation: String,
+    #[serde(default)]
+    lines: Vec<ChatLine>,
+    #[serde(default)]
+    nick: String,
+}
+
+fn check_short(value: &str, max: usize) -> ApiResult<()> {
+    if value.chars().count() > max {
+        Err(ApiError::new(400, "A field of the request is too long."))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_language(value: &str) -> ApiResult<()> {
+    if valid_language(value) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            400,
+            "Name the language in words, like \"English\".",
+        ))
+    }
+}
+
+/// Builds the prompt for a feature, and the name of the answer field.
+fn prompt_for(feature: &str, body: &[u8]) -> ApiResult<(Prompt, &'static str)> {
+    match feature {
+        "summarize" => {
+            let request: SummarizeRequest = parse(body)?;
+            if request.lines.is_empty() {
+                return Err(ApiError::new(400, "There are no messages to summarize."));
+            }
+            check_short(&request.conversation, 100)?;
+            check_short(&request.nick, 64)?;
+            check_language(&request.language)?;
+            Ok((
+                ai::summary_prompt(
+                    &request.conversation,
+                    &request.lines,
+                    &request.nick,
+                    &request.language,
+                ),
+                "summary",
+            ))
+        }
+        "translate" => {
+            let request: TranslateRequest = parse(body)?;
+            if request.text.trim().is_empty() {
+                return Err(ApiError::new(400, "There is no text to translate."));
+            }
+            check_short(&request.text, 4000)?;
+            check_language(&request.target)?;
+            Ok((
+                ai::translate_prompt(&request.text, &request.target),
+                "translation",
+            ))
+        }
+        _ => {
+            let request: AskRequest = parse(body)?;
+            if request.question.trim().is_empty() {
+                return Err(ApiError::new(400, "Ask a question."));
+            }
+            check_short(&request.question, 2000)?;
+            check_short(&request.conversation, 100)?;
+            check_short(&request.nick, 64)?;
+            Ok((
+                ai::ask_prompt(
+                    &request.question,
+                    &request.conversation,
+                    &request.lines,
+                    &request.nick,
+                ),
+                "answer",
+            ))
+        }
+    }
+}
+
+async fn ai_feature(
+    mut req: Request,
+    env: &Env,
+    ctx: &Context,
+    feature: &'static str,
+) -> ApiResult<Response> {
+    let started = now_millis();
+    let device = authenticate(&req, env, ctx).await?;
+    let mut usage = store::Usage {
+        device_id: Some(device.id),
+        feature,
+        status: 200,
+        latency_ms: 0,
+        model: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+        neurons: 0.0,
+        created_at: now_seconds(),
+    };
+    let result = async {
+        check_rate(env, "AI_LIMIT", &device).await?;
+        let body = read_body(&mut req).await?;
+        let (prompt, field) = prompt_for(feature, &body)?;
+        let completion = ai::complete(env, &prompt).await.map_err(|err| {
+            console_error!(
+                "{}",
+                json!({"event": "ai_failed", "feature": feature, "error": err.to_string()})
+            );
+            ApiError::new(
+                502,
+                "The AI service is not available right now. Please try again.",
+            )
+        })?;
+        Ok::<_, ApiError>((completion, field))
+    }
+    .await;
+
+    usage.latency_ms = now_millis().saturating_sub(started);
+    let response = match result {
+        Ok((completion, field)) => {
+            usage.model.clone_from(&completion.model);
+            usage.input_tokens = completion.input_tokens;
+            usage.output_tokens = completion.output_tokens;
+            usage.neurons = completion.neurons;
+            let mut answer = Map::new();
+            answer.insert(field.to_string(), Value::String(completion.text));
+            Ok(Response::from_json(&answer)?)
+        }
+        Err(err) => {
+            usage.status = err.status;
+            Err(err)
+        }
+    };
+    record(env, ctx, usage);
+    response
+}
+
+async fn link_preview(req: Request, env: &Env, ctx: &Context) -> ApiResult<Response> {
+    let started = now_millis();
+    let device = authenticate(&req, env, ctx).await?;
+    check_rate(env, "PREVIEW_LIMIT", &device).await?;
+    let url = req
+        .url()?
+        .query_pairs()
+        .find(|(key, _)| key == "url")
+        .map(|(_, value)| value.into_owned())
+        .ok_or_else(|| ApiError::new(400, "Which link?"))?;
+    if !preview::allowed_url(&url) {
+        return Err(ApiError::new(400, "This link can't be previewed."));
+    }
+
+    let kv = env.kv("PREVIEWS")?;
+    let key = format!("p:{}", auth::sha256_hex(&url));
+    let cached = kv.get(&key).text().await?;
+    let found = match cached {
+        Some(text) => serde_json::from_str::<preview::Preview>(&text).ok(),
+        None => {
+            let fetched = preview::fetch_preview(&url).await.unwrap_or_else(|err| {
+                console_log!(
+                    "{}",
+                    json!({"event": "preview_failed", "error": err.to_string()})
+                );
+                None
+            });
+            // Pages without a preview are remembered for a shorter time.
+            let (value, ttl) = match &fetched {
+                Some(found) => (serde_json::to_string(found).unwrap_or_default(), 86_400),
+                None => ("none".to_string(), 6 * 3600),
+            };
+            ctx.wait_until(async move {
+                let stored = match kv.put(&key, value) {
+                    Ok(builder) => builder.expiration_ttl(ttl).execute().await,
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = stored {
+                    console_error!(
+                        "{}",
+                        json!({"event": "preview_cache_failed", "error": err.to_string()})
+                    );
+                }
+            });
+            fetched
+        }
+    };
+
+    let status = if found.is_some() { 200 } else { 204 };
+    record(
+        env,
+        ctx,
+        store::Usage {
+            device_id: Some(device.id),
+            feature: "preview",
+            status,
+            latency_ms: now_millis().saturating_sub(started),
+            model: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            neurons: 0.0,
+            created_at: now_seconds(),
+        },
+    );
+    match found {
+        Some(found) => Ok(Response::from_json(&found)?),
+        None => Ok(Response::empty()?.with_status(204)),
+    }
+}
+
+/// Stores the usage record after the response is sent.
+fn record(env: &Env, ctx: &Context, usage: store::Usage) {
+    console_log!(
+        "{}",
+        json!({"event": "request", "feature": usage.feature, "status": usage.status, "latency_ms": usage.latency_ms, "neurons": usage.neurons})
+    );
+    let Ok(db) = env.d1("DB") else {
+        return;
+    };
+    ctx.wait_until(async move {
+        if let Err(err) = store::record_usage(&db, &usage).await {
+            console_error!(
+                "{}",
+                json!({"event": "usage_failed", "error": err.to_string()})
+            );
+        }
+    });
+}
+
+async fn admin_route(
+    mut req: Request,
+    env: &Env,
+    method: Method,
+    path: &str,
+) -> ApiResult<Response> {
+    let expected = env
+        .secret("ADMIN_PASSWORD")
+        .map(|secret| secret.to_string())
+        .unwrap_or_default();
+    let given = auth::basic_password(req.headers().get("Authorization")?.as_deref());
+    if !given.is_some_and(|given| auth::password_matches(&given, &expected)) {
+        let mut response = Response::error("Sign in to see the dashboard.", 401)?;
+        response.headers_mut().set(
+            "WWW-Authenticate",
+            "Basic realm=\"Chat App Cloud\", charset=\"UTF-8\"",
+        )?;
+        return Ok(response);
+    }
+
+    let db = env.d1("DB")?;
+    let now = now_seconds();
+    match (method, path) {
+        (Method::Get, "/admin") => dashboard(env, &db, now, None).await,
+        (Method::Post, "/admin/devices") => {
+            same_origin(&req)?;
+            let form = req.form_data().await?;
+            let name = match form.get("name") {
+                Some(FormEntry::Field(name)) => name.trim().chars().take(60).collect::<String>(),
+                _ => String::new(),
+            };
+            let name = if name.is_empty() {
+                "Device".to_string()
+            } else {
+                name
+            };
+            let token = auth::new_token(&random_bytes()?);
+            store::create_device(&db, &name, &auth::sha256_hex(&token), now).await?;
+            dashboard(env, &db, now, Some((&name, &token))).await
+        }
+        (Method::Post, path)
+            if path.starts_with("/admin/devices/") && path.ends_with("/revoke") =>
+        {
+            same_origin(&req)?;
+            let id: i64 = path
+                .trim_start_matches("/admin/devices/")
+                .trim_end_matches("/revoke")
+                .parse()
+                .map_err(|_| ApiError::new(404, "Not found"))?;
+            store::revoke_device(&db, id, now).await?;
+            let mut url = req.url()?;
+            url.set_path("/admin");
+            Ok(Response::redirect_with_status(url, 303)?)
+        }
+        _ => Err(ApiError::new(404, "Not found")),
+    }
+}
+
+async fn dashboard(
+    env: &Env,
+    db: &D1Database,
+    now: i64,
+    new_token: Option<(&str, &str)>,
+) -> ApiResult<Response> {
+    let stats = store::stats(db, now).await?;
+    let model = env
+        .var("AI_MODEL")
+        .map(|var| var.to_string())
+        .unwrap_or_default();
+    let mut response =
+        Response::from_html(admin::page(&stats, &model, crate::VERSION, new_token, now))?;
+    response.headers_mut().set(
+        "Content-Security-Policy",
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    )?;
+    Ok(response)
+}
+
+/// Browsers send the dashboard password to any site's form, so changes must
+/// come from the dashboard itself.
+fn same_origin(req: &Request) -> ApiResult<()> {
+    let expected = req.url()?.origin().ascii_serialization();
+    match req.headers().get("Origin")? {
+        Some(origin) if origin == expected => Ok(()),
+        _ => Err(ApiError::new(
+            403,
+            "This change must be made from the dashboard.",
+        )),
+    }
+}
+
+/// 32 bytes from the runtime's cryptographic random source.
+fn random_bytes() -> worker::Result<[u8; 32]> {
+    let crypto = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("crypto"))?;
+    let get_random_values: js_sys::Function =
+        js_sys::Reflect::get(&crypto, &JsValue::from_str("getRandomValues"))?.dyn_into()?;
+    let array = js_sys::Uint8Array::new_with_length(32);
+    get_random_values.call1(&crypto, &array)?;
+    let mut bytes = [0u8; 32];
+    array.copy_to(&mut bytes);
+    Ok(bytes)
+}

@@ -1,0 +1,41 @@
+[package]
+name = "chat-app"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "A desktop IRC client for Linux"
+repository = "https://github.com/bobvasic/chat-app"
+license = "ISC"
+publish = false
+
+[lib]
+name = "chat_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "chat-app"
+path = "src/main.rs"
+
+[dependencies]
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+pango = { version = "0.22", features = ["v1_50"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+env_logger = "0.11"
+log = "0.4"
+rustls-native-certs = "0.8"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = "0.26"
+toml = "1"
+webpki-roots = "1"
+
+[build-dependencies]
+glib-build-tools = "0.22"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

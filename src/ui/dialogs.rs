@@ -1,0 +1,389 @@
+//! Dialogs: adding or editing a network, preferences, confirmations and About.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use adw::prelude::*;
+use chat_app::config::{NetworkConfig, Preferences, parse_channel_list};
+use chat_app::{APP_ID, APP_NAME, VERSION};
+use gtk::pango;
+
+/// The fields of the network dialog.
+struct Form {
+    name: adw::EntryRow,
+    host: adw::EntryRow,
+    port: adw::SpinRow,
+    tls: adw::SwitchRow,
+    accept_invalid_certs: adw::SwitchRow,
+    server_password: adw::PasswordEntryRow,
+    nickname: adw::EntryRow,
+    username: adw::EntryRow,
+    realname: adw::EntryRow,
+    account: adw::EntryRow,
+    account_password: adw::PasswordEntryRow,
+    channels: adw::EntryRow,
+    autoconnect: adw::SwitchRow,
+}
+
+impl Form {
+    fn read(&self) -> NetworkConfig {
+        NetworkConfig {
+            name: self.name.text().trim().to_string(),
+            host: self.host.text().trim().to_string(),
+            port: self.port.value().round() as u16,
+            tls: self.tls.is_active(),
+            accept_invalid_certs: self.accept_invalid_certs.is_active(),
+            nickname: self.nickname.text().trim().to_string(),
+            username: self.username.text().trim().to_string(),
+            realname: self.realname.text().trim().to_string(),
+            server_password: self.server_password.text().to_string(),
+            sasl_account: self.account.text().trim().to_string(),
+            sasl_password: self.account_password.text().to_string(),
+            channels: parse_channel_list(&self.channels.text()),
+            autoconnect: self.autoconnect.is_active(),
+        }
+    }
+}
+
+/// Asks for a network's settings. `existing` fills in the form for editing.
+pub fn network(
+    parent: &impl IsA<gtk::Widget>,
+    existing: Option<&NetworkConfig>,
+    default_nick: &str,
+    on_save: impl Fn(NetworkConfig) + 'static,
+) {
+    let editing = existing.is_some();
+    let config = existing.cloned().unwrap_or_else(|| NetworkConfig {
+        nickname: default_nick.to_string(),
+        ..NetworkConfig::default()
+    });
+
+    let port = adw::SpinRow::with_range(1.0, 65535.0, 1.0);
+    port.set_title("Port");
+    port.set_value(f64::from(config.port));
+    let form = Rc::new(Form {
+        name: entry_row("Name (optional)", &config.name),
+        host: entry_row("Server address", &config.host),
+        port,
+        tls: switch_row(
+            "Use encryption (TLS)",
+            "Recommended. Encrypted connections usually use port 6697.",
+            config.tls,
+        ),
+        accept_invalid_certs: switch_row(
+            "Accept invalid certificates",
+            "Only for servers with self-signed certificates",
+            config.accept_invalid_certs,
+        ),
+        server_password: password_row("Server password (optional)", &config.server_password),
+        nickname: entry_row("Nickname", &config.nickname),
+        username: entry_row("Username (optional)", &config.username),
+        realname: entry_row("Real name (optional)", &config.realname),
+        account: entry_row("Account name", &config.sasl_account),
+        account_password: password_row("Account password", &config.sasl_password),
+        channels: entry_row("Channels", &config.channels.join(", ")),
+        autoconnect: switch_row("Connect at startup", "", config.autoconnect),
+    });
+    form.tls
+        .bind_property("active", &form.accept_invalid_certs, "sensitive")
+        .sync_create()
+        .build();
+    // Switching encryption also switches the usual port, unless it was changed.
+    {
+        let port = form.port.clone();
+        form.tls.connect_active_notify(move |row| {
+            let current = port.value().round() as u16;
+            if row.is_active() && current == 6667 {
+                port.set_value(6697.0);
+            } else if !row.is_active() && current == 6697 {
+                port.set_value(6667.0);
+            }
+        });
+    }
+
+    let page = adw::PreferencesPage::new();
+    page.add(&group(
+        "Server",
+        None,
+        &[
+            form.host.upcast_ref(),
+            form.port.upcast_ref(),
+            form.tls.upcast_ref(),
+            form.accept_invalid_certs.upcast_ref(),
+            form.server_password.upcast_ref(),
+            form.name.upcast_ref(),
+        ],
+    ));
+    page.add(&group(
+        "You",
+        None,
+        &[
+            form.nickname.upcast_ref(),
+            form.username.upcast_ref(),
+            form.realname.upcast_ref(),
+        ],
+    ));
+    page.add(&group(
+        "Account",
+        Some("If your nickname is registered, Chat App logs in to the account when it connects. Leave these empty otherwise."),
+        &[form.account.upcast_ref(), form.account_password.upcast_ref()],
+    ));
+    page.add(&group(
+        "Channels",
+        Some("Separate channels with commas. For a channel with a key, add the key after its name: #private secret"),
+        &[form.channels.upcast_ref(), form.autoconnect.upcast_ref()],
+    ));
+
+    let title = adw::WindowTitle::new(
+        if editing {
+            "Edit Network"
+        } else {
+            "Add Network"
+        },
+        "",
+    );
+    let cancel = gtk::Button::with_mnemonic("_Cancel");
+    let save = gtk::Button::builder()
+        .label(if editing { "_Save" } else { "_Add" })
+        .use_underline(true)
+        .css_classes(["suggested-action"])
+        .build();
+    let header = adw::HeaderBar::builder()
+        .show_start_title_buttons(false)
+        .show_end_title_buttons(false)
+        .title_widget(&title)
+        .build();
+    header.pack_start(&cancel);
+    header.pack_end(&save);
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&page));
+    let dialog = adw::Dialog::builder()
+        .title(title.title().as_str())
+        .content_width(520)
+        .content_height(720)
+        .child(&toolbar)
+        .build();
+
+    // The save button works only for usable settings; the header says what is missing.
+    let validate: Rc<dyn Fn()> = {
+        let form = form.clone();
+        let save = save.clone();
+        let title = title.clone();
+        Rc::new(move || {
+            let problem = form.read().problem();
+            save.set_sensitive(problem.is_none());
+            title.set_subtitle(problem.unwrap_or_default());
+        })
+    };
+    validate();
+    for row in [&form.host, &form.nickname] {
+        let validate = validate.clone();
+        row.connect_changed(move |_| validate());
+    }
+    {
+        let validate = validate.clone();
+        form.port.connect_value_notify(move |_| validate());
+    }
+
+    {
+        let dialog = dialog.clone();
+        cancel.connect_clicked(move |_| {
+            dialog.close();
+        });
+    }
+    {
+        let dialog = dialog.clone();
+        let form = form.clone();
+        save.connect_clicked(move |_| {
+            let config = form.read();
+            if config.problem().is_none() {
+                on_save(config);
+                dialog.close();
+            }
+        });
+    }
+    dialog.present(Some(parent));
+    if !editing {
+        form.host.grab_focus();
+    }
+}
+
+/// The preferences window. Every change is applied at once through `on_change`.
+pub fn preferences(
+    parent: &impl IsA<gtk::Widget>,
+    current: &Preferences,
+    current_font: Option<pango::FontDescription>,
+    on_change: impl Fn(Preferences) + 'static,
+) {
+    let state = Rc::new(RefCell::new(current.clone()));
+    let changed: Rc<dyn Fn()> = {
+        let state = state.clone();
+        Rc::new(move || on_change(state.borrow().clone()))
+    };
+
+    let timestamps = switch_row("Show timestamps", "", current.show_timestamps);
+    let joins = switch_row("Show joins, parts and quits", "", current.show_joins_parts);
+    let notifications = switch_row(
+        "Notify about mentions and private messages",
+        "When the window is in the background or another conversation is open",
+        current.notifications,
+    );
+    for (row, setting) in [
+        (
+            &timestamps,
+            (|p: &mut Preferences, on| p.show_timestamps = on) as fn(&mut Preferences, bool),
+        ),
+        (&joins, |p, on| p.show_joins_parts = on),
+        (&notifications, |p, on| p.notifications = on),
+    ] {
+        let state = state.clone();
+        let changed = changed.clone();
+        row.connect_active_notify(move |row| {
+            setting(&mut state.borrow_mut(), row.is_active());
+            changed();
+        });
+    }
+
+    let font_button = gtk::FontDialogButton::builder()
+        .dialog(&gtk::FontDialog::builder().title("Message Font").build())
+        .valign(gtk::Align::Center)
+        .use_font(true)
+        .build();
+    let system_font = || {
+        gtk::Settings::default()
+            .and_then(|settings| settings.gtk_font_name())
+            .map(|name| pango::FontDescription::from_string(&name))
+    };
+    let shown_font = if current.font.is_empty() {
+        current_font.or_else(system_font)
+    } else {
+        Some(pango::FontDescription::from_string(&current.font))
+    };
+    if let Some(font) = shown_font {
+        font_button.set_font_desc(&font);
+    }
+    // Showing the default font again after a reset is not a font choice.
+    let resetting = Rc::new(Cell::new(false));
+    {
+        let state = state.clone();
+        let changed = changed.clone();
+        let resetting = resetting.clone();
+        font_button.connect_font_desc_notify(move |button| {
+            if resetting.get() {
+                return;
+            }
+            state.borrow_mut().font = button
+                .font_desc()
+                .map(|font| font.to_string())
+                .unwrap_or_default();
+            changed();
+        });
+    }
+    let reset = gtk::Button::builder()
+        .icon_name("edit-undo-symbolic")
+        .tooltip_text("Use the system font")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    {
+        let font_button = font_button.clone();
+        reset.connect_clicked(move |_| {
+            state.borrow_mut().font.clear();
+            changed();
+            if let Some(font) = system_font() {
+                resetting.set(true);
+                font_button.set_font_desc(&font);
+                resetting.set(false);
+            }
+        });
+    }
+    let font_row = adw::ActionRow::builder().title("Message font").build();
+    font_row.add_suffix(&reset);
+    font_row.add_suffix(&font_button);
+
+    let page = adw::PreferencesPage::builder()
+        .title("General")
+        .icon_name("preferences-system-symbolic")
+        .build();
+    page.add(&group(
+        "Messages",
+        None,
+        &[
+            timestamps.upcast_ref(),
+            joins.upcast_ref(),
+            font_row.upcast_ref(),
+        ],
+    ));
+    page.add(&group("Notifications", None, &[notifications.upcast_ref()]));
+    let dialog = adw::PreferencesDialog::builder()
+        .title("Preferences")
+        .search_enabled(false)
+        .build();
+    dialog.add(&page);
+    dialog.present(Some(parent));
+}
+
+/// Asks before removing a network.
+pub fn confirm_remove(parent: &impl IsA<gtk::Widget>, name: &str, on_confirm: impl Fn() + 'static) {
+    let dialog = adw::AlertDialog::new(
+        Some(&format!("Remove {name}?")),
+        Some("Chat App disconnects from this network and forgets its settings."),
+    );
+    dialog.add_responses(&[("cancel", "_Cancel"), ("remove", "_Remove")]);
+    dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    dialog.connect_response(None, move |_, response| {
+        if response == "remove" {
+            on_confirm();
+        }
+    });
+    dialog.present(Some(parent));
+}
+
+pub fn about(parent: &impl IsA<gtk::Widget>) {
+    let dialog = adw::AboutDialog::builder()
+        .application_name(APP_NAME)
+        .application_icon(APP_ID)
+        .version(VERSION)
+        .developer_name("Bob Vasic")
+        .comments("A desktop IRC client for Linux.")
+        .website("https://github.com/bobvasic/chat-app")
+        .issue_url("https://github.com/bobvasic/chat-app/issues")
+        .build();
+    dialog.present(Some(parent));
+}
+
+fn group(title: &str, description: Option<&str>, rows: &[&gtk::Widget]) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder().title(title).build();
+    if let Some(description) = description {
+        group.set_description(Some(description));
+    }
+    for row in rows {
+        group.add(*row);
+    }
+    group
+}
+
+fn entry_row(title: &str, text: &str) -> adw::EntryRow {
+    adw::EntryRow::builder().title(title).text(text).build()
+}
+
+fn password_row(title: &str, text: &str) -> adw::PasswordEntryRow {
+    adw::PasswordEntryRow::builder()
+        .title(title)
+        .text(text)
+        .build()
+}
+
+fn switch_row(title: &str, subtitle: &str, active: bool) -> adw::SwitchRow {
+    let row = adw::SwitchRow::builder()
+        .title(title)
+        .active(active)
+        .build();
+    if !subtitle.is_empty() {
+        row.set_subtitle(subtitle);
+    }
+    row
+}

@@ -1,0 +1,7 @@
+/target
+/cloud/target
+/cloud/build
+/cloud/node_modules
+/cloud/.wrangler
+.claude/settings.local.json
+*.swp

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Chat App
+GenericName=IRC Client
+Comment=Chat on IRC networks
+Exec=chat-app
+Icon=io.github.bobvasic.ChatApp
+Terminal=false
+Categories=Network;Chat;IRCClient;
+Keywords=IRC;Chat;Messaging;Channels;
+StartupNotify=true
+StartupWMClass=io.github.bobvasic.ChatApp
+SingleMainWindow=true

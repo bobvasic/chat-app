@@ -11,6 +11,7 @@ A fast, native IRC client for the Linux desktop.
 - **Secure by default:** encrypted connections (TLS), logging in to your registered account when you connect (SASL), and server passwords. Servers with self-signed certificates work after you allow them.
 - **Any network, any way in:** classic IRC servers by name and port, and servers you reach over WebSocket by address (`wss://example.org/irc`).
 - **Stays connected:** reconnects on its own with increasing delays, rejoins your channels and remembers them for next time.
+- **Nothing missed:** on networks that keep history, such as the Chat App network, joining a channel shows the recent conversation, and after a reconnect you get exactly what was said while you were away. History takes its place by time and never counts as unread.
 - **Readable chat:** nickname colours, aligned columns, IRC colours and formatting, clickable links, and a highlight on messages that mention you.
 - **Stays out of your way:** unread and mention counts in the sidebar, desktop notifications for mentions and private messages, and joins and parts you can hide.
 - **Fast typing:** Tab completes nicknames, channels and commands; Up and Down bring back what you typed; Page Up and Page Down scroll the conversation.

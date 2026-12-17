@@ -60,7 +60,12 @@ Its domains are added to the deployment's routes.
   buttons as the owner dashboard, and nothing about other networks. It has its own user
   name and password, set as the secret `NETWORK_ADMIN_<ID>`; without it the page is off.
 - **Its domain** serves the network's WebSocket address, its admin page, and a page for
-  browsers that says how to connect. Nothing else is served there.
+  browsers that offers Chat App and says how to connect. The page leads with a download
+  button for the visitor's computer (Windows, Mac or Linux, read from the browser),
+  first-run steps, and the other downloads. `/download/<name>` (`windows`, `mac`,
+  `mac-intel`, `linux-deb`, `linux`) passes the latest release's file through under the
+  domain's own address; a Mac browser that reports an Intel processor gets the Intel
+  build. Nothing else is served there.
 
 ## API
 

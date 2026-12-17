@@ -9,6 +9,7 @@
 pub mod admin;
 pub mod ai;
 pub mod auth;
+pub mod downloads;
 pub mod irc;
 pub mod networks;
 pub mod preview;

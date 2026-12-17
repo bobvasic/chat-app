@@ -1,8 +1,8 @@
-//! The owner dashboard: who is on the chat network, then requests, AI cost,
-//! speed, errors and devices, with forms to add and revoke device tokens.
-//! Plain HTML, no scripts.
+//! The owner dashboard: who is on the chat networks and the private
+//! networks' members, then requests, AI cost, speed, errors and devices,
+//! with forms to manage members and device tokens. Plain HTML, no scripts.
 
-use crate::irc::Report;
+use crate::irc::{MemberSummary, Report};
 use crate::store::{DayRow, Stats, Totals, format_utc, neurons_to_usd};
 
 pub fn escape(text: &str) -> String {
@@ -147,18 +147,156 @@ fn network_section(network: Option<(&Report, &str)>) -> String {
                 "<tr><td>{name}</td><td>{}</td><td class=wrap>{}</td><td>{}</td></tr>",
                 channel.users,
                 escape(&channel.topic),
-                clear_history_form(&channel.name, false)
+                clear_history_form("", &channel.name, false)
             ));
         }
         out.push_str("</table>");
     }
-    out.push_str(&clear_history_form("", true));
+    out.push_str(&clear_history_form("", "", true));
     out
 }
 
+/// A private network: its members first, then the same numbers as the
+/// public network.
+fn private_network_section(network: &PrivateNetwork) -> String {
+    let mut out = format!("<h2>{} network</h2>", escape(network.name));
+    let Some(report) = network.report else {
+        out.push_str("<p class=empty>The network did not answer. Reload in a moment.</p>");
+        return out;
+    };
+    let stats = &report.stats;
+    out.push_str(&format!(
+        "<p class=small>Members only. They connect to <code>{}</code> with their account name \
+         and access key.</p><div class=cards>",
+        escape(network.address)
+    ));
+    let connecting = if stats.unregistered > 0 {
+        format!("{} still connecting", stats.unregistered)
+    } else {
+        String::new()
+    };
+    out.push_str(&card("Online now", &stats.users.to_string(), &connecting));
+    let opers = report.members.iter().filter(|m| m.oper).count();
+    out.push_str(&card(
+        "Members",
+        &report.members.len().to_string(),
+        &match opers {
+            0 => String::new(),
+            1 => "1 operator".into(),
+            n => format!("{n} operators"),
+        },
+    ));
+    out.push_str(&card(
+        "Channels",
+        &stats.channels.to_string(),
+        "with people in them",
+    ));
+    out.push_str(&card(
+        "Messages (24 hours)",
+        &report.messages_day.to_string(),
+        &format!(
+            "{} kept as history · {}",
+            report.messages_stored,
+            size(report.storage_bytes)
+        ),
+    ));
+    out.push_str("</div>");
+
+    if report.members.is_empty() {
+        out.push_str(
+            "<p class=empty>No members yet. Add the first one below: you get their access key.</p>",
+        );
+    } else {
+        out.push_str(
+            "<table><tr><th>Member</th><th>Role</th><th>Online</th><th>Last login</th>\
+             <th>Added</th><th></th></tr>",
+        );
+        for member in &report.members {
+            out.push_str(&member_row(network.id, member));
+        }
+        out.push_str("</table>");
+    }
+    out.push_str(&format!(
+        "<form method=post action=\"/admin/networks/{}/members\" class=add>\
+         <input name=name maxlength=20 pattern=\"[A-Za-z][A-Za-z0-9-]*\" \
+         placeholder=\"Account name, like bob\" required>\
+         <label><input type=checkbox name=oper value=1> Operator</label>\
+         <button>Add member</button></form>",
+        escape(network.id)
+    ));
+
+    if !report.channels.is_empty() {
+        out.push_str(
+            "<table class=gap><tr><th>Channel</th><th>People</th><th>Topic</th><th></th></tr>",
+        );
+        for channel in report.channels.iter().take(25) {
+            out.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td class=wrap>{}</td><td>{}</td></tr>",
+                escape(&channel.name),
+                channel.users,
+                escape(&channel.topic),
+                clear_history_form(network.id, &channel.name, false)
+            ));
+        }
+        out.push_str("</table>");
+    }
+    out.push_str(&clear_history_form(network.id, "", true));
+    out
+}
+
+fn member_row(network: &str, member: &MemberSummary) -> String {
+    let action = |what: &str, label: &str, extra: &str, class: &str| {
+        format!(
+            "<form method=post action=\"/admin/networks/{}/members/{}/{what}\">{extra}\
+             <button class=\"{class}\">{label}</button></form>",
+            escape(network),
+            escape(&member.name)
+        )
+    };
+    let (role, toggle) = if member.oper {
+        (
+            "Operator",
+            action(
+                "role",
+                "Make member",
+                "<input type=hidden name=oper value=0>",
+                "quiet",
+            ),
+        )
+    } else {
+        (
+            "Member",
+            action(
+                "role",
+                "Make operator",
+                "<input type=hidden name=oper value=1>",
+                "quiet",
+            ),
+        )
+    };
+    let online = match member.sessions {
+        0 => "<span class=muted>—</span>".to_string(),
+        1 => "<span class=on>●</span> online".to_string(),
+        n => format!("<span class=on>●</span> {n} sessions"),
+    };
+    format!(
+        "<tr><td><b>{}</b></td><td>{role}</td><td>{online}</td><td>{}</td><td>{}</td>\
+         <td class=actions>{}{toggle}{}</td></tr>",
+        escape(&member.name),
+        member
+            .last_login
+            .map(format_utc)
+            .unwrap_or_else(|| "never".into()),
+        format_utc(member.created).get(..10).unwrap_or_default(),
+        action("key", "New key", "", "quiet"),
+        action("remove", "Remove", "", "danger"),
+    )
+}
+
 /// A button that deletes a channel's history; with `ask`, a field for the
-/// channel name too, for channels that are empty now.
-fn clear_history_form(channel: &str, ask: bool) -> String {
+/// channel name too, for channels that are empty now. `network` is a
+/// private network's id, or empty for the public one.
+fn clear_history_form(network: &str, channel: &str, ask: bool) -> String {
     let field = if ask {
         "<input name=channel maxlength=50 placeholder=\"#channel\" required>".to_string()
     } else {
@@ -168,23 +306,65 @@ fn clear_history_form(channel: &str, ask: bool) -> String {
         )
     };
     let class = if ask { "add" } else { "inline" };
+    let network = if network.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<input type=hidden name=network value=\"{}\">",
+            escape(network)
+        )
+    };
     format!(
-        "<form method=post action=\"/admin/network/clear-history\" class={class}>{field}\
+        "<form method=post action=\"/admin/network/clear-history\" class={class}>{network}{field}\
          <button class=danger>Clear history</button></form>"
     )
 }
 
-/// The whole dashboard. `network` is the chat network's report and the
-/// address clients use; `new_token` is a device just created, whose token
-/// is shown once.
-pub fn page(
-    stats: &Stats,
-    model: &str,
-    version: &str,
-    network: Option<(&Report, &str)>,
-    new_token: Option<(&str, &str)>,
-    now: i64,
-) -> String {
+/// A private network on the dashboard.
+pub struct PrivateNetwork<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    /// What members put in their app as the server.
+    pub address: &'a str,
+    pub report: Option<&'a Report>,
+}
+
+/// A member's access key, just made: shown this once.
+pub struct NewKey<'a> {
+    /// The network's name.
+    pub network: &'a str,
+    pub address: &'a str,
+    pub account: &'a str,
+    pub key: &'a str,
+}
+
+/// Everything the dashboard shows.
+pub struct Dashboard<'a> {
+    pub stats: &'a Stats,
+    pub model: &'a str,
+    pub version: &'a str,
+    /// The public network's report and the address clients use.
+    pub network: Option<(&'a Report, &'a str)>,
+    pub private: Vec<PrivateNetwork<'a>>,
+    /// A device just added: its name and token, shown once.
+    pub new_token: Option<(&'a str, &'a str)>,
+    pub new_key: Option<NewKey<'a>>,
+    /// Why the last change didn't happen.
+    pub notice: Option<&'a str>,
+    pub now: i64,
+}
+
+/// The whole dashboard.
+pub fn page(dashboard: &Dashboard) -> String {
+    let &Dashboard {
+        stats,
+        model,
+        version,
+        network,
+        new_token,
+        now,
+        ..
+    } = dashboard;
     let mut body = String::new();
     body.push_str(&format!(
         "<header><h1>Chat App Cloud</h1><p>Version {} · model {} · {}</p></header>",
@@ -201,8 +381,28 @@ pub fn page(
             escape(token)
         ));
     }
+    if let Some(key) = &dashboard.new_key {
+        body.push_str(&format!(
+            "<section class=token><h2>Access key for {account} on {network}</h2>\
+             <p>Copy it now: it is shown only this once. Send it to {account} privately; \
+             anyone who has it can log in as them.</p><code>{key}</code>\
+             <p class=small>To connect: server <b>{address}</b>, account name <b>{account}</b>, \
+             and this key as the password. In Chat App: <b>Add a Network</b>, then \
+             <b>Account name</b> and <b>Account password</b>.</p></section>",
+            account = escape(key.account),
+            network = escape(key.network),
+            key = escape(key.key),
+            address = escape(key.address),
+        ));
+    }
+    if let Some(notice) = dashboard.notice {
+        body.push_str(&format!("<p class=notice>{}</p>", escape(notice)));
+    }
 
     body.push_str(&network_section(network));
+    for private in &dashboard.private {
+        body.push_str(&private_network_section(private));
+    }
     body.push_str(&window_cards("AI features, last 24 hours", &stats.day));
     if let Some(p95) = stats.p95_latency_day {
         body.push_str(&format!(
@@ -363,6 +563,10 @@ button.danger{background:var(--bad)}
 .token{background:var(--card);border:2px solid var(--accent);border-radius:12px;padding:4px 16px 14px}
 .token code{display:block;font-size:15px;word-break:break-all;padding:10px;border-radius:8px;background:var(--bg)}
 .empty{color:var(--muted)}footer{margin-top:36px;font-size:13px}td.wrap{white-space:normal}form.inline button{padding:4px 10px;font-size:13px}.cards+table{margin-top:10px}
+input[type=checkbox]{flex:none;width:auto;margin:0 6px 0 0}label{display:flex;align-items:center;color:var(--muted)}
+td.actions form{display:inline-block;margin-right:6px}td.actions button{padding:4px 10px;font-size:13px}
+button.quiet{background:transparent;color:var(--accent);border:1px solid var(--line)}.on{color:var(--ok)}table.gap{margin-top:14px}
+.notice{border:2px solid var(--bad);border-radius:12px;padding:10px 14px;background:var(--card)}
 @media (max-width:700px){table{display:block;overflow-x:auto}}
 ";
 
@@ -405,9 +609,23 @@ mod tests {
         assert_eq!(usd(100_000.0), "$1.10");
     }
 
+    fn dashboard(stats: &Stats) -> Dashboard<'_> {
+        Dashboard {
+            stats,
+            model: "model-x",
+            version: "0.1.0",
+            network: None,
+            private: Vec::new(),
+            new_token: None,
+            new_key: None,
+            notice: None,
+            now: 0,
+        }
+    }
+
     #[test]
     fn renders_an_empty_dashboard() {
-        let html = page(&Stats::default(), "model-x", "0.1.0", None, None, 0);
+        let html = page(&dashboard(&Stats::default()));
         assert!(html.contains("No devices yet"));
         assert!(html.contains("model-x"));
         assert!(html.contains("The network did not answer"));
@@ -436,14 +654,10 @@ mod tests {
             storage_bytes: 56_000,
             ..Report::default()
         };
-        let html = page(
-            &Stats::default(),
-            "m",
-            "1",
-            Some((&report, "wss://example.test/irc")),
-            None,
-            0,
-        );
+        let html = page(&Dashboard {
+            network: Some((&report, "wss://example.test/irc")),
+            ..dashboard(&Stats::default())
+        });
         assert!(html.contains("wss://example.test/irc"));
         assert!(html.contains("1 still connecting"));
         assert!(html.contains("1234 kept as history · 56 KB"));
@@ -489,11 +703,88 @@ mod tests {
             }],
             ..Stats::default()
         };
-        let html = page(&stats, "m", "1", None, Some(("ThinkPad", "cat_secret")), 0);
+        let html = page(&Dashboard {
+            new_token: Some(("ThinkPad", "cat_secret")),
+            ..dashboard(&stats)
+        });
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<script>"));
         assert!(html.contains("/admin/devices/7/revoke"));
         assert!(html.contains("cat_secret"));
         assert!(html.contains("<td class=bad>502</td>"));
+    }
+
+    #[test]
+    fn shows_private_networks_and_their_members() {
+        use crate::irc::{ChannelSummary, MemberSummary};
+        let report = Report {
+            members_only: true,
+            members: vec![
+                MemberSummary {
+                    name: "bob".into(),
+                    oper: true,
+                    created: 1_797_508_800,
+                    last_login: Some(1_797_508_900),
+                    sessions: 2,
+                },
+                MemberSummary {
+                    name: "alice".into(),
+                    ..MemberSummary::default()
+                },
+            ],
+            channels: vec![ChannelSummary {
+                name: "#raptorlabs".into(),
+                users: 1,
+                topic: "Team".into(),
+                secret: false,
+            }],
+            ..Report::default()
+        };
+        let stats = Stats::default();
+        let html = page(&Dashboard {
+            private: vec![PrivateNetwork {
+                id: "raptorlabs",
+                name: "RaptorLabs",
+                address: "wss://irc.raptorlabs.chat",
+                report: Some(&report),
+            }],
+            new_key: Some(NewKey {
+                network: "RaptorLabs",
+                address: "wss://irc.raptorlabs.chat",
+                account: "alice",
+                key: "cak_secret",
+            }),
+            notice: Some("There is already a member with that name."),
+            ..dashboard(&stats)
+        });
+        assert!(html.contains("<h2>RaptorLabs network</h2>"));
+        assert!(html.contains("Access key for alice on RaptorLabs"));
+        assert!(html.contains("<code>cak_secret</code>"));
+        assert!(html.contains("<p class=notice>There is already a member with that name.</p>"));
+        assert!(html.contains("1 operator"));
+        assert!(html.contains("2 sessions"));
+        assert!(html.contains("/admin/networks/raptorlabs/members/bob/key"));
+        assert!(html.contains("/admin/networks/raptorlabs/members/alice/remove"));
+        assert!(html.contains("Make member"), "bob is an operator");
+        assert!(html.contains("Make operator"), "alice is not");
+        assert!(html.contains("action=\"/admin/networks/raptorlabs/members\""));
+        assert!(html.contains("<input type=hidden name=network value=\"raptorlabs\">"));
+        assert!(html.contains("never"), "alice never logged in");
+
+        let empty = Report {
+            members_only: true,
+            ..Report::default()
+        };
+        let html = page(&Dashboard {
+            private: vec![PrivateNetwork {
+                id: "raptorlabs",
+                name: "RaptorLabs",
+                address: "wss://irc.raptorlabs.chat",
+                report: Some(&empty),
+            }],
+            ..dashboard(&stats)
+        });
+        assert!(html.contains("No members yet"));
+        assert!(!html.contains("Access key for"));
     }
 }

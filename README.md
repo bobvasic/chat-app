@@ -7,6 +7,7 @@ A fast, native IRC client for the Linux desktop.
 ## Features
 
 - **Its own network:** with the cloud service, **Join the Chat App Network** connects you in one click and opens `#chat-app`. Anyone with the address can join from Chat App or any client that speaks IRC over WebSocket.
+- **Private networks:** the cloud service also runs members-only networks on their own domains, such as the RaptorLabs network at `wss://irc.raptorlabs.chat`. The owner adds members and hands out their access keys; nobody else gets in.
 - **Several networks at once**, each with its channels and private conversations in the sidebar.
 - **Secure by default:** encrypted connections (TLS), logging in to your registered account when you connect (SASL), and server passwords. Servers with self-signed certificates work after you allow them.
 - **Any network, any way in:** classic IRC servers by name and port, and servers you reach over WebSocket by address (`wss://example.org/irc`).
@@ -45,11 +46,11 @@ To try it without installing, run `cargo run --release`.
 
 With the cloud service set up (see below), press **Join the Chat App Network** on the welcome page or in the main menu. Chat App adds the network, connects with your user name as nickname and opens `#chat-app`.
 
-For any other network, press **Add a Network** (or <kbd>Ctrl</kbd>+<kbd>N</kbd>), enter the server address and a nickname, and list the channels you want to join. The address is a server name such as `irc.libera.chat`, or a full `wss://` address for servers you reach over WebSocket. If your nickname is registered, fill in the account name and password so Chat App logs you in when it connects.
+For any other network, press **Add a Network** (or <kbd>Ctrl</kbd>+<kbd>N</kbd>), enter the server address and a nickname, and list the channels you want to join. The address is a server name such as `irc.libera.chat`, or a full `wss://` address for servers you reach over WebSocket. If your nickname is registered, or the network is for members only, fill in the account name and password (for a private network, your access key) so Chat App logs you in when it connects.
 
 ## Smart features
 
-The optional cloud service (see [`cloud/`](cloud/README.md)) hosts the Chat App network, and with it Chat App can also:
+The optional cloud service (see [`cloud/`](cloud/README.md)) hosts the Chat App network and private networks, and with it Chat App can also:
 
 - **Catch you up:** press the ✦ button in a channel, or type `/summary`, for a short summary of the messages you missed. The points that mention you come first.
 - **Translate:** `/translate` translates the last message into your language. `/translate German good morning` puts the German translation in the message box so you can check it before sending. You can also right-click selected text and choose **Translate Selection**.

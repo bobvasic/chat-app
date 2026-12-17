@@ -915,6 +915,11 @@ fn members_log_in_with_sasl_plain() {
         welcome[0],
         ":irc.test 001 bob :Welcome to the RaptorLabs network, bob!~bob@raptorlabs/bob"
     );
+    assert_eq!(
+        welcome.last().unwrap(),
+        ":bob!~bob@raptorlabs/bob MODE bob +o",
+        "operator accounts learn they are operators"
+    );
     assert_eq!(logins.borrow().as_slice(), [("bob".to_string(), T0)]);
     assert_eq!(
         h.net.stats().opers,

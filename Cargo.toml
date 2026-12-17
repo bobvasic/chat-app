@@ -63,7 +63,8 @@ A fast, native IRC client: several networks at once, encrypted connections, \
 account logins, chat history and members-only networks."""
 section = "net"
 priority = "optional"
-depends = "$auto"
+# The SVG image loader draws the app's color icon.
+depends = "$auto, librsvg2-common"
 assets = [
     ["target/release/chat-app", "usr/bin/", "755"],
     ["data/io.github.bobvasic.ChatApp.desktop", "usr/share/applications/", "644"],

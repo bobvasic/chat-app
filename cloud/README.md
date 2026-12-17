@@ -9,7 +9,7 @@ The cloud service behind the Chat App network, private networks and Chat App's s
 - **An assistant** that answers questions, using the conversation for context when asked.
 - **Link previews** with title, description and site name. The service fetches the pages, so the sites behind the links never see your address.
 - **Device tokens:** each computer gets its own token, which can be revoked.
-- **Owner dashboard** at `/admin`: who is on each network and its busiest channels, with a button to clear a channel's history; each private network's members, with buttons to add one (their access key is shown once), give a new key, make an operator and remove; then requests, exact AI cost, speed, errors and devices for the last day, week and month.
+- **Owner dashboard** at `/admin` (sign-in attempts are limited per address): who is on each network and its busiest channels, with a button to clear a channel's history; each private network's members, with buttons to add one (their access key is shown once), give a new key, make an operator and remove; then requests, exact AI cost, speed, errors and devices for the last day, week and month.
 
 Every request is limited per device and recorded with its exact AI usage.
 
@@ -55,8 +55,12 @@ Its domains are added to the deployment's routes.
 - **Operators** are chosen on the dashboard. There is no operator password.
 - **Separate:** every network has its own storage. Nothing is shared with the public
   network or between private networks.
-- **Its domain** serves the network's WebSocket address, and a page for browsers that
-  says how to connect. Nothing else is served there.
+- **Its own admin page** at `/admin` on its domain (for RaptorLabs,
+  `https://raptorlabs.chat/admin`): that network's members and channels with the same
+  buttons as the owner dashboard, and nothing about other networks. It has its own user
+  name and password, set as the secret `NETWORK_ADMIN_<ID>`; without it the page is off.
+- **Its domain** serves the network's WebSocket address, its admin page, and a page for
+  browsers that says how to connect. Nothing else is served there.
 
 ## API
 
@@ -85,6 +89,7 @@ Secrets:
 | Name | Purpose |
 | --- | --- |
 | `ADMIN_PASSWORD` | Owner dashboard password. Device tokens are created on the dashboard and shown once. |
+| `NETWORK_ADMIN_<ID>` | Optional, per private network, like `NETWORK_ADMIN_RAPTORLABS`: `user:password` for its own admin page at `/admin` on its domain. |
 | `IRC_CLOAK_KEY` | Key for the hashes that hide visitors' addresses, different on every network. Changing it changes every cloak. |
 | `IRC_OPER_PASSWORD` | Lets the owner become a network operator with `/oper admin <password>`. |
 | `IRC_PASSWORD` | Optional. When set, the network asks every client for this password. |

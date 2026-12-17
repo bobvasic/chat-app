@@ -53,7 +53,7 @@ impl NetworkSpec {
                 .id
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-        let name_ok = !self.name.is_empty() && !self.name.contains([' ', ',', '\0']);
+        let name_ok = !self.name.is_empty() && !self.name.contains([' ', ',', '"', '\0']);
         id_ok
             && name_ok
             && !self.server.is_empty()
@@ -77,6 +77,15 @@ impl NetworkSpec {
     /// What members put in their app as the server.
     pub fn address(&self) -> String {
         format!("wss://{}", self.server)
+    }
+
+    /// The secret holding `user:password` for the network's own admin page
+    /// at `/admin` on its domains. Without it, the page is off.
+    pub fn admin_secret(&self) -> String {
+        format!(
+            "NETWORK_ADMIN_{}",
+            self.id.to_ascii_uppercase().replace('-', "_")
+        )
     }
 
     /// How the server runs: members only, with operators chosen on the
@@ -230,6 +239,12 @@ mod tests {
         assert_eq!(spec.history_days, 30);
         assert_eq!(spec.object_name(), "net:raptorlabs");
         assert_eq!(spec.address(), "wss://irc.raptorlabs.chat");
+        assert_eq!(spec.admin_secret(), "NETWORK_ADMIN_RAPTORLABS");
+        let dashed = NetworkSpec {
+            id: "team-x".into(),
+            ..spec.clone()
+        };
+        assert_eq!(dashed.admin_secret(), "NETWORK_ADMIN_TEAM_X");
         let specs = vec![spec.clone()];
         assert_eq!(for_host(&specs, "RaptorLabs.chat"), Some(&spec));
         assert_eq!(for_host(&specs, "irc.raptorlabs.chat"), Some(&spec));

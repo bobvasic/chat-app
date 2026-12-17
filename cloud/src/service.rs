@@ -100,14 +100,21 @@ fn private_stub(env: &Env, spec: &NetworkSpec) -> worker::Result<worker::Stub> {
         .get_by_name_with_location_hint(&spec.object_name(), "weur")
 }
 
-/// A private network's own domain serves only its IRC address and a page
-/// for browsers that says how to connect.
+/// A private network's own domain serves only its IRC address, its admin
+/// page and a page for browsers that says how to connect.
 async fn private_host(req: Request, env: &Env, spec: &NetworkSpec) -> worker::Result<Response> {
     let upgrade = req.headers().get("Upgrade")?.unwrap_or_default();
     if upgrade.eq_ignore_ascii_case("websocket") {
         return irc_connect(req, env, private_stub(env, spec)?).await;
     }
-    let mut response = match (req.method(), req.path().as_str()) {
+    let path = req.path();
+    let mut response = match (req.method(), path.as_str()) {
+        (_, admin) if admin == "/admin" || admin.starts_with("/admin/") => {
+            match network_admin(req, env, spec, admin).await {
+                Ok(response) => response,
+                Err(err) => Response::error(err.message, err.status)?,
+            }
+        }
         (Method::Get | Method::Head, "/") => {
             let mut page = Response::from_html(networks::landing_page(spec))?;
             let headers = page.headers_mut();
@@ -177,6 +184,14 @@ async fn network_call(
     let status = response.status_code();
     let answer = response.json::<Value>().await.unwrap_or(Value::Null);
     Ok((status, answer))
+}
+
+/// A posted form; a post without one counts as an empty form, as buttons
+/// with no fields may send.
+async fn read_form(req: &mut Request) -> worker::FormData {
+    req.form_data()
+        .await
+        .unwrap_or_else(|_| worker::FormData::new())
 }
 
 fn form_field(form: &worker::FormData, name: &str) -> String {
@@ -547,29 +562,45 @@ async fn admin_route(
         .secret("ADMIN_PASSWORD")
         .map(|secret| secret.to_string())
         .unwrap_or_default();
-    let given = auth::basic_password(req.headers().get("Authorization")?.as_deref());
-    if !given.is_some_and(|given| auth::password_matches(&given, &expected)) {
-        let mut response = Response::error("Sign in to see the dashboard.", 401)?;
-        response.headers_mut().set(
-            "WWW-Authenticate",
-            "Basic realm=\"Chat App Cloud\", charset=\"UTF-8\"",
-        )?;
-        return Ok(response);
+    let check = |_user: &str, password: &str| auth::password_matches(password, &expected);
+    if let Some(answer) = admin_login(&req, env, "Chat App Cloud", check).await? {
+        return Ok(answer);
     }
 
     let db = env.d1("DB")?;
     let now = now_seconds();
+    let not_found = || ApiError::new(404, "Not found");
     if method == Method::Post
         && let Some(rest) = path.strip_prefix("/admin/networks/")
     {
         same_origin(&req)?;
-        return member_route(req, env, &db, now, specs, rest).await;
+        let parts: Vec<&str> = rest.split('/').collect();
+        let spec = specs
+            .iter()
+            .find(|spec| Some(spec.id.as_str()) == parts.first().copied())
+            .ok_or_else(not_found)?;
+        let form = read_form(&mut req).await;
+        let outcome = change_members(&form, &private_stub(env, spec)?, &parts[1..]).await?;
+        return match outcome {
+            Outcome::Done => back_to_admin(&req),
+            Outcome::Key { account, key } => {
+                let extra = Extra::NewKey {
+                    spec,
+                    account: &account,
+                    key: &key,
+                };
+                dashboard(env, &db, &req, now, specs, extra).await
+            }
+            Outcome::Refused(text) => {
+                dashboard(env, &db, &req, now, specs, Extra::Notice(&text)).await
+            }
+        };
     }
     match (method, path) {
         (Method::Get, "/admin") => dashboard(env, &db, &req, now, specs, Extra::None).await,
         (Method::Post, "/admin/devices") => {
             same_origin(&req)?;
-            let form = req.form_data().await?;
+            let form = read_form(&mut req).await;
             let name = match form.get("name") {
                 Some(FormEntry::Field(name)) => name.trim().chars().take(60).collect::<String>(),
                 _ => String::new(),
@@ -585,8 +616,7 @@ async fn admin_route(
         }
         (Method::Post, "/admin/network/clear-history") => {
             same_origin(&req)?;
-            let form = req.form_data().await?;
-            let channel = form_field(&form, "channel");
+            let form = read_form(&mut req).await;
             // Which network: a private one by its id, or the public one.
             let stub = match form_field(&form, "network").as_str() {
                 "" => network_stub(env)?,
@@ -595,18 +625,15 @@ async fn admin_route(
                     specs
                         .iter()
                         .find(|spec| spec.id == id)
-                        .ok_or_else(|| ApiError::new(404, "Not found"))?,
+                        .ok_or_else(not_found)?,
                 )?,
             };
-            let (status, _) =
-                network_call(&stub, "/clear-history", json!({"channel": channel})).await?;
-            if status != 200 {
-                let notice = "That is not a channel name.";
-                return dashboard(env, &db, &req, now, specs, Extra::Notice(notice)).await;
+            match clear_channel_history(&form, &stub).await? {
+                Outcome::Refused(text) => {
+                    dashboard(env, &db, &req, now, specs, Extra::Notice(&text)).await
+                }
+                _ => back_to_admin(&req),
             }
-            let mut url = req.url()?;
-            url.set_path("/admin");
-            Ok(see_other(&url)?)
         }
         (Method::Post, path)
             if path.starts_with("/admin/devices/") && path.ends_with("/revoke") =>
@@ -616,78 +643,202 @@ async fn admin_route(
                 .trim_start_matches("/admin/devices/")
                 .trim_end_matches("/revoke")
                 .parse()
-                .map_err(|_| ApiError::new(404, "Not found"))?;
+                .map_err(|_| not_found())?;
             store::revoke_device(&db, id, now).await?;
-            let mut url = req.url()?;
-            url.set_path("/admin");
-            Ok(see_other(&url)?)
+            back_to_admin(&req)
         }
-        _ => Err(ApiError::new(404, "Not found")),
+        _ => Err(not_found()),
     }
 }
 
-/// The owner's changes to a private network's members:
-/// `<id>/members` adds one, `<id>/members/<name>/<key|role|remove>` changes one.
-async fn member_route(
+/// The dashboards' sign-in. `None` lets the request through; otherwise the
+/// answer is the sign-in prompt, or a refusal after too many tries. Every
+/// try with a user name and password counts against the address it came
+/// from, so passwords can't be guessed at speed.
+async fn admin_login(
+    req: &Request,
+    env: &Env,
+    realm: &str,
+    check: impl Fn(&str, &str) -> bool,
+) -> ApiResult<Option<Response>> {
+    let header = req.headers().get("Authorization")?;
+    if let Some((user, password)) = auth::basic_credentials(header.as_deref()) {
+        let address = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
+        let outcome = env
+            .rate_limiter("ADMIN_LOGIN_LIMIT")?
+            .limit(address)
+            .await?;
+        if !outcome.success {
+            return Ok(Some(Response::error(
+                "Too many sign-in attempts. Wait a minute and try again.",
+                429,
+            )?));
+        }
+        if check(&user, &password) {
+            return Ok(None);
+        }
+        console_log!("{}", json!({"event": "admin_login_failed", "realm": realm}));
+    }
+    let mut response = Response::error("Sign in to see the dashboard.", 401)?;
+    response.headers_mut().set(
+        "WWW-Authenticate",
+        &format!("Basic realm=\"{realm}\", charset=\"UTF-8\""),
+    )?;
+    Ok(Some(response))
+}
+
+/// What a change on an admin page leads to.
+enum Outcome {
+    /// Done: back to the page.
+    Done,
+    /// A member's new access key, to show once.
+    Key { account: String, key: String },
+    /// Why the change didn't happen.
+    Refused(String),
+}
+
+/// Changes to a private network's members: `members` adds one,
+/// `members/<name>/<key|role|remove>` changes one.
+async fn change_members(
+    form: &worker::FormData,
+    stub: &worker::Stub,
+    parts: &[&str],
+) -> ApiResult<Outcome> {
+    let (path, body, shows_key) = match parts {
+        ["members"] => (
+            "/members/add",
+            json!({"name": form_field(form, "name"), "oper": !form_field(form, "oper").is_empty()}),
+            true,
+        ),
+        ["members", name, "key"] => ("/members/key", json!({"name": name}), true),
+        ["members", name, "role"] => (
+            "/members/role",
+            json!({"name": name, "oper": form_field(form, "oper") == "1"}),
+            false,
+        ),
+        ["members", name, "remove"] => ("/members/remove", json!({"name": name}), false),
+        _ => return Err(ApiError::new(404, "Not found")),
+    };
+    let (status, answer) = network_call(stub, path, body).await?;
+    Ok(if status != 200 {
+        let text = answer["error"]
+            .as_str()
+            .unwrap_or("That didn't work. Please try again.");
+        Outcome::Refused(text.to_string())
+    } else if shows_key {
+        Outcome::Key {
+            account: answer["name"].as_str().unwrap_or_default().to_string(),
+            key: answer["key"].as_str().unwrap_or_default().to_string(),
+        }
+    } else {
+        Outcome::Done
+    })
+}
+
+async fn clear_channel_history(form: &worker::FormData, stub: &worker::Stub) -> ApiResult<Outcome> {
+    let body = json!({"channel": form_field(form, "channel")});
+    let (status, _) = network_call(stub, "/clear-history", body).await?;
+    Ok(if status == 200 {
+        Outcome::Done
+    } else {
+        Outcome::Refused("That is not a channel name.".into())
+    })
+}
+
+/// After a change, back to the admin page it came from.
+fn back_to_admin(req: &Request) -> ApiResult<Response> {
+    let mut url = req.url()?;
+    url.set_path("/admin");
+    url.set_query(None);
+    Ok(see_other(&url)?)
+}
+
+/// A private network's own admin page, `/admin` on its domains: its members
+/// and channels, behind the network's own user name and password. Off when
+/// the network has none.
+async fn network_admin(
     mut req: Request,
     env: &Env,
-    db: &D1Database,
-    now: i64,
-    specs: &[NetworkSpec],
-    rest: &str,
+    spec: &NetworkSpec,
+    path: &str,
 ) -> ApiResult<Response> {
-    let parts: Vec<&str> = rest.split('/').collect();
     let not_found = || ApiError::new(404, "Not found");
-    let spec = specs
-        .iter()
-        .find(|spec| Some(spec.id.as_str()) == parts.first().copied())
+    let expected = env
+        .secret(&spec.admin_secret())
+        .map(|secret| secret.to_string())
+        .ok()
+        .filter(|login| login.contains(':'))
         .ok_or_else(not_found)?;
+    let realm = format!("{} admin", spec.name);
+    let check = |user: &str, password: &str| auth::login_matches(user, password, &expected);
+    if let Some(answer) = admin_login(&req, env, &realm, check).await? {
+        return Ok(answer);
+    }
     let stub = private_stub(env, spec)?;
-    let form = req.form_data().await?;
-    let (status, answer, shows_key) = match parts.as_slice() {
-        [_, "members"] => {
-            let body = json!({"name": form_field(&form, "name"), "oper": !form_field(&form, "oper").is_empty()});
-            let (status, answer) = network_call(&stub, "/members/add", body).await?;
-            (status, answer, true)
+    let outcome = match (req.method(), path) {
+        (Method::Get, "/admin") => return network_admin_page(env, spec, None, None).await,
+        (Method::Post, "/admin/network/clear-history") => {
+            same_origin(&req)?;
+            let form = read_form(&mut req).await;
+            // Only this network's channels.
+            if form_field(&form, "network") != spec.id {
+                return Err(not_found());
+            }
+            clear_channel_history(&form, &stub).await?
         }
-        [_, "members", name, "key"] => {
-            let (status, answer) =
-                network_call(&stub, "/members/key", json!({"name": name})).await?;
-            (status, answer, true)
-        }
-        [_, "members", name, "role"] => {
-            let body = json!({"name": name, "oper": form_field(&form, "oper") == "1"});
-            let (status, answer) = network_call(&stub, "/members/role", body).await?;
-            (status, answer, false)
-        }
-        [_, "members", name, "remove"] => {
-            let (status, answer) =
-                network_call(&stub, "/members/remove", json!({"name": name})).await?;
-            (status, answer, false)
+        (Method::Post, path) => {
+            let rest = path
+                .strip_prefix("/admin/networks/")
+                .ok_or_else(not_found)?;
+            let parts: Vec<&str> = rest.split('/').collect();
+            if parts.first().copied() != Some(spec.id.as_str()) {
+                return Err(not_found());
+            }
+            same_origin(&req)?;
+            let form = read_form(&mut req).await;
+            change_members(&form, &stub, &parts[1..]).await?
         }
         _ => return Err(not_found()),
     };
-    if status != 200 {
-        let notice = answer["error"]
-            .as_str()
-            .unwrap_or("That didn't work. Please try again.")
-            .to_string();
-        return dashboard(env, db, &req, now, specs, Extra::Notice(&notice)).await;
+    match outcome {
+        Outcome::Done => back_to_admin(&req),
+        Outcome::Key { account, key } => {
+            network_admin_page(env, spec, Some((&account, &key)), None).await
+        }
+        Outcome::Refused(text) => network_admin_page(env, spec, None, Some(&text)).await,
     }
-    if shows_key {
-        let account = answer["name"].as_str().unwrap_or_default().to_string();
-        let key = answer["key"].as_str().unwrap_or_default().to_string();
-        let extra = Extra::NewKey {
-            spec,
-            account: &account,
-            key: &key,
-        };
-        return dashboard(env, db, &req, now, specs, extra).await;
-    }
-    let mut url = req.url()?;
-    url.set_path("/admin");
-    Ok(see_other(&url)?)
 }
+
+async fn network_admin_page(
+    env: &Env,
+    spec: &NetworkSpec,
+    new_key: Option<(&str, &str)>,
+    notice: Option<&str>,
+) -> ApiResult<Response> {
+    let report = network_report(private_stub(env, spec)).await;
+    let address = spec.address();
+    let network = admin::PrivateNetwork {
+        id: &spec.id,
+        name: &spec.name,
+        address: &address,
+        report: report.as_ref(),
+    };
+    let key = new_key.map(|(account, key)| admin::NewKey {
+        network: &spec.name,
+        address: &address,
+        account,
+        key,
+    });
+    let html = admin::network_page(&network, key.as_ref(), notice, now_seconds());
+    let mut response = Response::from_html(html)?;
+    response
+        .headers_mut()
+        .set("Content-Security-Policy", DASHBOARD_CSP)?;
+    Ok(response)
+}
+
+/// The admin pages need no scripts and post only to themselves.
+const DASHBOARD_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 async fn dashboard(
     env: &Env,
@@ -748,10 +899,9 @@ async fn dashboard(
         Extra::Notice(text) => page.notice = Some(text),
     }
     let mut response = Response::from_html(admin::page(&page))?;
-    response.headers_mut().set(
-        "Content-Security-Policy",
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-    )?;
+    response
+        .headers_mut()
+        .set("Content-Security-Policy", DASHBOARD_CSP)?;
     Ok(response)
 }
 

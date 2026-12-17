@@ -1,0 +1,1642 @@
+//! The main window, and the controller that ties together the model, the
+//! network connections and the widgets.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
+
+use adw::prelude::*;
+use chat_app::config::{Config, NetworkConfig, Preferences};
+use chat_app::input::{self, Action, Context, SayKind};
+use chat_app::irc::{Message, ctcp, format};
+use chat_app::model::{BufferId, BufferKind, Change, LineKind, State, Status};
+use chat_app::net::{self, ChannelJoin, ConnectionConfig, NetEvent, ReconnectPolicy};
+use chat_app::{APP_ID, APP_NAME, NetworkId};
+use gtk::glib::translate::IntoGlib;
+use gtk::{gdk, gio, glib, pango};
+use tokio::sync::mpsc;
+
+use super::chat::ChatView;
+use super::dialogs;
+use super::sidebar::Sidebar;
+use super::users::UserList;
+
+const NOT_CONNECTED: &str = "Not connected. Use Connect in the menu, or type /connect.";
+const SAVE_DELAY: Duration = Duration::from_secs(2);
+const HISTORY: usize = 200;
+
+type Shared = Rc<RefCell<App>>;
+type WeakApp = Weak<RefCell<App>>;
+type Events = mpsc::UnboundedSender<(NetworkId, NetEvent)>;
+
+/// Runs `f` on the app unless it is gone or busy. The app is busy when the
+/// signal comes from one of its own widget changes, which it already handles.
+fn with_app<R>(weak: &WeakApp, fallback: R, f: impl FnOnce(&mut App) -> R) -> R {
+    let Some(shared) = weak.upgrade() else {
+        return fallback;
+    };
+    let Ok(mut app) = shared.try_borrow_mut() else {
+        return fallback;
+    };
+    f(&mut app)
+}
+
+/// Opens the main window, or brings it to the front when it is already open.
+pub fn activate(application: &adw::Application, runtime: &tokio::runtime::Handle) {
+    if let Some(window) = application.active_window() {
+        window.present();
+        return;
+    }
+    let config_path = glib::user_config_dir().join("chat-app").join("config.toml");
+    let (config, load_problem) = load_config(&config_path);
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let shared = App::new(application, runtime.clone(), events, config, config_path);
+
+    // Network events arrive here, on the main thread, in batches.
+    let weak = Rc::downgrade(&shared);
+    glib::spawn_future_local(async move {
+        while let Some((id, event)) = receiver.recv().await {
+            let Some(shared) = weak.upgrade() else {
+                break;
+            };
+            let mut app = shared.borrow_mut();
+            app.on_net_event(id, event);
+            while let Ok((id, event)) = receiver.try_recv() {
+                app.on_net_event(id, event);
+            }
+            app.update_actions();
+        }
+    });
+
+    let window = shared.borrow().w.window.clone();
+    shared.borrow_mut().start(load_problem);
+    window.present();
+}
+
+/// Reads the settings. A file that can't be read is moved aside, so saving
+/// later cannot overwrite what the user wrote.
+fn load_config(path: &std::path::Path) -> (Config, Option<String>) {
+    match Config::load(path) {
+        Ok(config) => (config, None),
+        Err(err) => {
+            let backup = path.with_extension("toml.invalid");
+            let moved = std::fs::rename(path, &backup).is_ok();
+            log::error!("Could not read {}: {err}", path.display());
+            let problem = if moved {
+                format!(
+                    "Your settings could not be read and were moved to {}",
+                    backup.display()
+                )
+            } else {
+                format!("Your settings could not be read: {err}")
+            };
+            (Config::default(), Some(problem))
+        }
+    }
+}
+
+struct NetworkEntry {
+    id: NetworkId,
+    config: NetworkConfig,
+    handle: Option<net::Handle>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl NetworkEntry {
+    fn running(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_closed())
+    }
+}
+
+/// Tab completion in progress: pressing Tab again picks the next candidate.
+struct Completion {
+    start: usize,
+    end: usize,
+    original: String,
+    candidates: Vec<String>,
+    index: usize,
+    result: String,
+}
+
+struct Widgets {
+    window: adw::ApplicationWindow,
+    toasts: adw::ToastOverlay,
+    split: adw::NavigationSplitView,
+    content_page: adw::NavigationPage,
+    stack: gtk::Stack,
+    title: adw::WindowTitle,
+    users_split: adw::OverlaySplitView,
+    users_button: gtk::ToggleButton,
+    menu_button: gtk::MenuButton,
+    entry: gtk::Entry,
+    nick_button: gtk::Button,
+    font_css: gtk::CssProvider,
+}
+
+pub struct App {
+    application: adw::Application,
+    w: Widgets,
+    chat: ChatView,
+    sidebar: Sidebar,
+    users: UserList,
+    runtime: tokio::runtime::Handle,
+    events: Events,
+    state: State,
+    config: Config,
+    config_path: PathBuf,
+    networks: Vec<NetworkEntry>,
+    next_network: NetworkId,
+    current: Option<BufferId>,
+    menu_kind: Option<Option<BufferKind>>,
+    history: Vec<String>,
+    history_position: Option<usize>,
+    draft: String,
+    completion: Option<Completion>,
+    focus_on_join: HashSet<(NetworkId, String)>,
+    join_keys: HashMap<(NetworkId, String), String>,
+    users_wanted: bool,
+    save_scheduled: bool,
+    weak: WeakApp,
+}
+
+impl App {
+    fn new(
+        application: &adw::Application,
+        runtime: tokio::runtime::Handle,
+        events: Events,
+        config: Config,
+        config_path: PathBuf,
+    ) -> Shared {
+        let dark = adw::StyleManager::default().is_dark();
+        let chat = ChatView::new(dark);
+        let sidebar = Sidebar::new();
+        let users = UserList::new();
+        let w = build_widgets(application, &chat, &sidebar, &users);
+        let shared = Rc::new(RefCell::new(App {
+            application: application.clone(),
+            w,
+            chat,
+            sidebar,
+            users,
+            runtime,
+            events,
+            state: State::new(),
+            config,
+            config_path,
+            networks: Vec::new(),
+            next_network: 1,
+            current: None,
+            menu_kind: None,
+            history: Vec::new(),
+            history_position: None,
+            draft: String::new(),
+            completion: None,
+            focus_on_join: HashSet::new(),
+            join_keys: HashMap::new(),
+            users_wanted: true,
+            save_scheduled: false,
+            weak: Weak::new(),
+        }));
+        shared.borrow_mut().weak = Rc::downgrade(&shared);
+        connect_signals(&shared);
+        install_actions(&shared);
+        shared
+    }
+
+    fn start(&mut self, load_problem: Option<String>) {
+        let preferences = self.config.preferences.clone();
+        self.w.window.set_default_size(
+            preferences.window_width.max(360),
+            preferences.window_height.max(300),
+        );
+        if preferences.window_maximized {
+            self.w.window.maximize();
+        }
+        self.apply_preferences(&preferences);
+
+        for network in self.config.networks.clone() {
+            self.add_network_entry(network);
+        }
+        match self
+            .state
+            .networks()
+            .first()
+            .map(|network| network.server_buffer().id)
+        {
+            Some(id) => self.select_buffer(id),
+            None => self.select_fallback(),
+        }
+        let autoconnect: Vec<NetworkId> = self
+            .networks
+            .iter()
+            .filter(|entry| entry.config.autoconnect)
+            .map(|entry| entry.id)
+            .collect();
+        for id in autoconnect {
+            self.connect(id);
+        }
+        if let Some(problem) = load_problem {
+            self.toast(&problem);
+        }
+    }
+
+    // ----- networks -----
+
+    fn entry(&self, id: NetworkId) -> Option<&NetworkEntry> {
+        self.networks.iter().find(|entry| entry.id == id)
+    }
+
+    fn current_network(&self) -> Option<NetworkId> {
+        self.current
+            .and_then(|id| self.state.buffer(id))
+            .map(|(network, _)| network.id)
+    }
+
+    fn add_network_entry(&mut self, config: NetworkConfig) -> NetworkId {
+        let id = self.next_network;
+        self.next_network += 1;
+        let changes = self
+            .state
+            .add_network(id, config.display_name(), config.nickname.trim());
+        self.networks.push(NetworkEntry {
+            id,
+            config,
+            handle: None,
+            task: None,
+        });
+        self.apply(changes);
+        id
+    }
+
+    fn connect(&mut self, id: NetworkId) {
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        if entry.running() {
+            return;
+        }
+        if let Some(problem) = entry.config.problem() {
+            let server = self
+                .state
+                .network(id)
+                .map(|network| network.server_buffer().id);
+            if let Some(server) = server {
+                self.local(
+                    server,
+                    LineKind::Error,
+                    &format!("Can't connect: {problem}."),
+                );
+            }
+            return;
+        }
+        let config = ConnectionConfig {
+            address: entry.config.address(),
+            registration: entry.config.registration(),
+            reconnect: ReconnectPolicy::default(),
+            quit_message: APP_NAME.to_string(),
+        };
+        let (handle, task) = net::spawn(&self.runtime, id, config, self.events.clone());
+        if let Some(entry) = self.networks.iter_mut().find(|entry| entry.id == id) {
+            entry.handle = Some(handle);
+            entry.task = Some(task);
+        }
+        self.update_actions();
+    }
+
+    fn disconnect(&mut self, id: NetworkId, reason: Option<String>) {
+        if let Some(handle) = self.entry(id).and_then(|entry| entry.handle.as_ref()) {
+            handle.quit(reason);
+        }
+    }
+
+    fn reconnect(&mut self, id: NetworkId) {
+        match self.entry(id) {
+            Some(entry) if entry.running() => {
+                if let Some(handle) = &entry.handle {
+                    handle.reconnect();
+                }
+            }
+            Some(_) => self.connect(id),
+            None => {}
+        }
+    }
+
+    fn is_online(&self, id: NetworkId) -> bool {
+        self.state
+            .network(id)
+            .is_some_and(|network| network.status == Status::Connected)
+            && self.entry(id).is_some_and(NetworkEntry::running)
+    }
+
+    fn send(&self, id: NetworkId, msg: Message) -> bool {
+        self.is_online(id)
+            && self
+                .entry(id)
+                .and_then(|entry| entry.handle.as_ref())
+                .is_some_and(|handle| handle.send(msg))
+    }
+
+    fn on_net_event(&mut self, id: NetworkId, event: NetEvent) {
+        if matches!(
+            event,
+            NetEvent::Disconnected {
+                reconnect_in: None,
+                ..
+            }
+        ) {
+            // Forget the handle only if it belongs to the task that ended, not
+            // to a newer connection started meanwhile.
+            if let Some(entry) = self.networks.iter_mut().find(|entry| entry.id == id)
+                && entry.handle.as_ref().is_some_and(net::Handle::is_closed)
+            {
+                entry.handle = None;
+                entry.task = None;
+            }
+        }
+        let changes = self.state.handle_event(id, &event);
+        self.apply(changes);
+    }
+
+    fn show_add_network(&mut self) {
+        let weak = self.weak.clone();
+        dialogs::network(&self.w.window, None, &default_nick(), move |config| {
+            with_app(&weak, (), |app| app.add_network(config));
+        });
+    }
+
+    fn add_network(&mut self, config: NetworkConfig) {
+        let id = self.add_network_entry(config);
+        self.save_now();
+        if let Some(server) = self
+            .state
+            .network(id)
+            .map(|network| network.server_buffer().id)
+        {
+            self.select_buffer(server);
+            self.w.split.set_show_content(true);
+        }
+        self.connect(id);
+    }
+
+    fn show_edit_network(&mut self) {
+        let Some(id) = self.current_network() else {
+            return;
+        };
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        let weak = self.weak.clone();
+        dialogs::network(&self.w.window, Some(&entry.config), "", move |config| {
+            with_app(&weak, (), |app| app.update_network(id, config));
+        });
+    }
+
+    fn update_network(&mut self, id: NetworkId, config: NetworkConfig) {
+        let Some(entry) = self.networks.iter_mut().find(|entry| entry.id == id) else {
+            return;
+        };
+        let needs_reconnect = entry.running() && connection_changed(&entry.config, &config);
+        let name = config.display_name().to_string();
+        let nick = config.nickname.trim().to_string();
+        entry.config = config;
+        let changes = self.state.update_network(id, &name, &nick);
+        self.apply(changes);
+        self.save_now();
+        self.update_header();
+        self.update_entry();
+        if needs_reconnect {
+            let toast = adw::Toast::builder()
+                .title("The new settings apply when you reconnect")
+                .button_label("Reconnect")
+                .action_name("win.reconnect-network")
+                .build();
+            self.w.toasts.add_toast(toast);
+        }
+    }
+
+    fn confirm_remove_network(&mut self) {
+        let Some(id) = self.current_network() else {
+            return;
+        };
+        let name = self
+            .state
+            .network(id)
+            .map(|network| network.name.clone())
+            .unwrap_or_default();
+        let weak = self.weak.clone();
+        dialogs::confirm_remove(&self.w.window, &name, move || {
+            with_app(&weak, (), |app| app.remove_network(id));
+        });
+    }
+
+    fn remove_network(&mut self, id: NetworkId) {
+        self.disconnect(id, None);
+        self.networks.retain(|entry| entry.id != id);
+        let changes = self.state.remove_network(id);
+        self.apply(changes);
+        self.save_now();
+    }
+
+    // ----- applying model changes -----
+
+    fn apply(&mut self, changes: Vec<Change>) {
+        let mut layout = false;
+        let mut users = false;
+        for change in changes {
+            match change {
+                Change::Layout(_) => layout = true,
+                Change::BufferRemoved(id) => {
+                    self.chat.remove(id);
+                    self.withdraw_notification(id);
+                    if self.current == Some(id) {
+                        self.current = None;
+                    }
+                    layout = true;
+                }
+                Change::Line(id, line) => self.chat.append(id, &line),
+                Change::Topic(id) => {
+                    if self.current == Some(id) {
+                        self.update_header();
+                    }
+                }
+                Change::Users(id) => users |= self.current == Some(id),
+                Change::Activity(id) => {
+                    self.sidebar.refresh(&self.state, id);
+                    if self.current == Some(id) {
+                        self.update_header();
+                    }
+                }
+                Change::Status(network) => {
+                    if let Some(network) = self.state.network(network) {
+                        self.sidebar.refresh_network(network);
+                    }
+                    if self.current_network() == Some(network) {
+                        self.update_header();
+                        self.update_entry();
+                    }
+                }
+                Change::Nick(network) => {
+                    if self.current_network() == Some(network) {
+                        self.update_entry();
+                    }
+                }
+                Change::Notify {
+                    buffer,
+                    title,
+                    body,
+                } => self.notify(buffer, &title, &body),
+                Change::SelfJoined { network, channel } => self.on_self_joined(network, &channel),
+                Change::SelfParted { network, channel } => self.forget_channel(network, &channel),
+            }
+        }
+        if layout {
+            self.sidebar.sync(&self.state, self.current);
+            if self.current.is_none() {
+                self.select_fallback();
+            }
+            self.update_view();
+        }
+        if users {
+            self.refresh_users();
+        }
+    }
+
+    fn select_buffer(&mut self, id: BufferId) {
+        if self.state.buffer(id).is_none() {
+            return;
+        }
+        if self.current != Some(id) {
+            self.current = Some(id);
+            self.chat.show(id);
+            self.completion = None;
+        }
+        self.sidebar.select(Some(id));
+        let changes = self.state.set_view(Some(id), self.w.window.is_active());
+        self.apply(changes);
+        self.withdraw_notification(id);
+        self.update_header();
+        self.update_entry();
+        self.update_actions();
+        self.refresh_users();
+        self.update_view();
+    }
+
+    /// Shows the first network, or nothing when there is none.
+    fn select_fallback(&mut self) {
+        match self
+            .state
+            .networks()
+            .first()
+            .map(|network| network.server_buffer().id)
+        {
+            Some(id) => self.select_buffer(id),
+            None => {
+                self.current = None;
+                self.chat.show_none();
+                let changes = self.state.set_view(None, self.w.window.is_active());
+                self.apply(changes);
+                self.update_header();
+                self.update_entry();
+                self.update_actions();
+                self.refresh_users();
+                self.update_view();
+            }
+        }
+    }
+
+    fn cycle_buffer(&mut self, step: isize) {
+        if let Some(next) = self.current.and_then(|id| self.sidebar.neighbor(id, step)) {
+            self.select_buffer(next);
+        }
+    }
+
+    fn update_view(&self) {
+        let page = if self.networks.is_empty() {
+            "welcome"
+        } else {
+            "chat"
+        };
+        self.w.stack.set_visible_child_name(page);
+    }
+
+    fn update_header(&self) {
+        let Some((network, buffer)) = self.current.and_then(|id| self.state.buffer(id)) else {
+            self.w.title.set_title(APP_NAME);
+            self.w.title.set_subtitle("");
+            self.w.title.set_tooltip_text(None);
+            self.w.users_button.set_visible(false);
+            return;
+        };
+        let topic = buffer.topic.as_deref().map(format::strip);
+        let (title, subtitle) = match buffer.kind {
+            BufferKind::Server => (network.name.clone(), network.status.describe()),
+            BufferKind::Channel if !buffer.joined => {
+                (buffer.name.clone(), "Not in this channel".to_string())
+            }
+            BufferKind::Channel => (buffer.name.clone(), topic.clone().unwrap_or_default()),
+            BufferKind::Query => (buffer.name.clone(), network.name.clone()),
+        };
+        self.w.title.set_title(&title);
+        self.w.title.set_subtitle(&subtitle);
+        self.w.title.set_tooltip_text(topic.as_deref());
+        self.w.content_page.set_title(&title);
+
+        let channel = buffer.kind == BufferKind::Channel;
+        self.w.users_button.set_visible(channel);
+        let show_users = channel && self.users_wanted && !self.w.users_split.is_collapsed();
+        if self.w.users_split.shows_sidebar() != show_users {
+            self.w.users_split.set_show_sidebar(show_users);
+        }
+    }
+
+    fn update_entry(&self) {
+        let current = self.current.and_then(|id| self.state.buffer(id));
+        let placeholder = match current {
+            Some((_, buffer)) if buffer.kind == BufferKind::Server => {
+                "Type a command, like /join #channel".to_string()
+            }
+            Some((_, buffer)) => format!("Message {}", buffer.name),
+            None => String::new(),
+        };
+        self.w.entry.set_placeholder_text(Some(&placeholder));
+        self.w.entry.set_sensitive(current.is_some());
+        match current {
+            Some((network, _)) if !network.nick.is_empty() => {
+                self.w.nick_button.set_label(&network.nick);
+                self.w.nick_button.set_visible(true);
+            }
+            _ => self.w.nick_button.set_visible(false),
+        }
+    }
+
+    fn update_actions(&mut self) {
+        let network = self.current_network();
+        let running = network
+            .and_then(|id| self.entry(id))
+            .is_some_and(NetworkEntry::running);
+        let kind = self
+            .current
+            .and_then(|id| self.state.buffer(id))
+            .map(|(_, buffer)| buffer.kind);
+        let conversation = matches!(kind, Some(BufferKind::Channel | BufferKind::Query));
+        for (name, enabled) in [
+            ("connect-network", network.is_some() && !running),
+            ("disconnect-network", running),
+            ("reconnect-network", network.is_some()),
+            ("edit-network", network.is_some()),
+            ("remove-network", network.is_some()),
+            ("close-buffer", conversation),
+            ("clear-buffer", kind.is_some()),
+        ] {
+            if let Some(action) = self
+                .w
+                .window
+                .lookup_action(name)
+                .and_downcast::<gio::SimpleAction>()
+            {
+                action.set_enabled(enabled);
+            }
+        }
+        if self.menu_kind != Some(kind) {
+            self.menu_kind = Some(kind);
+            self.w
+                .menu_button
+                .set_menu_model(Some(&conversation_menu(kind)));
+            self.w.menu_button.set_visible(kind.is_some());
+        }
+    }
+
+    fn refresh_users(&self) {
+        let dark = adw::StyleManager::default().is_dark();
+        match self.current.and_then(|id| self.state.buffer(id)) {
+            Some((network, buffer)) if buffer.kind == BufferKind::Channel => {
+                self.users.set_users(&network.sorted_users(buffer), dark);
+            }
+            _ => self.users.set_users(&[], dark),
+        }
+    }
+
+    fn set_dark(&mut self, dark: bool) {
+        self.chat.set_dark(dark);
+        self.refresh_users();
+    }
+
+    fn on_focus_change(&mut self) {
+        let focused = self.w.window.is_active();
+        let changes = self.state.set_view(self.current, focused);
+        self.apply(changes);
+        if focused && let Some(id) = self.current {
+            self.withdraw_notification(id);
+        }
+    }
+
+    fn notify(&self, buffer: BufferId, title: &str, body: &str) {
+        if !self.config.preferences.notifications {
+            return;
+        }
+        if self.w.window.is_active() && self.current == Some(buffer) {
+            return;
+        }
+        let notification = gio::Notification::new(title);
+        notification.set_body(Some(body));
+        notification
+            .set_default_action_and_target_value("app.open-buffer", Some(&buffer.0.to_variant()));
+        self.application
+            .send_notification(Some(&notification_id(buffer)), &notification);
+    }
+
+    fn withdraw_notification(&self, buffer: BufferId) {
+        self.application
+            .withdraw_notification(&notification_id(buffer));
+    }
+
+    fn toast(&self, text: &str) {
+        self.w.toasts.add_toast(adw::Toast::new(text));
+    }
+
+    fn local(&mut self, buffer: BufferId, kind: LineKind, text: &str) {
+        let changes = self.state.local_line(buffer, kind, text);
+        self.apply(changes);
+    }
+
+    // ----- typing -----
+
+    fn submit(&mut self) {
+        let text = self.w.entry.text().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.w.entry.set_text("");
+        self.remember(text.clone());
+        self.completion = None;
+        let Some(id) = self.current else {
+            return;
+        };
+        let Some((network, actions)) = self.state.buffer(id).map(|(network, buffer)| {
+            let context = Context {
+                kind: buffer.kind,
+                name: &buffer.name,
+                isupport: &network.isupport,
+            };
+            (network.id, input::plan(&text, &context))
+        }) else {
+            return;
+        };
+        for action in actions {
+            self.perform(network, id, action);
+        }
+    }
+
+    fn perform(&mut self, network: NetworkId, buffer: BufferId, action: Action) {
+        match action {
+            Action::Send(msg) => {
+                if !self.send(network, msg) {
+                    self.local(buffer, LineKind::Error, NOT_CONNECTED);
+                }
+            }
+            Action::Say { target, text, kind } => self.say(network, buffer, &target, &text, kind),
+            Action::Join(channels) => {
+                if !self.is_online(network) {
+                    self.local(buffer, LineKind::Error, NOT_CONNECTED);
+                    return;
+                }
+                let casemapping = self
+                    .state
+                    .network(network)
+                    .map(|n| n.casemapping())
+                    .unwrap_or_default();
+                if let Some(first) = channels.first() {
+                    self.focus_on_join
+                        .insert((network, casemapping.fold(&first.name)));
+                }
+                for channel in &channels {
+                    if let Some(key) = &channel.key {
+                        self.join_keys
+                            .insert((network, casemapping.fold(&channel.name)), key.clone());
+                    }
+                }
+                for msg in net::join_messages(&channels) {
+                    self.send(network, msg);
+                }
+            }
+            Action::OpenQuery(nick) => self.open_query(network, &nick),
+            Action::Close => self.close_buffer(buffer),
+            Action::Clear => self.chat.clear(buffer),
+            Action::Connect => self.connect(network),
+            Action::Disconnect(reason) => self.disconnect(network, reason),
+            Action::Reconnect => self.reconnect(network),
+            Action::Info(text) => self.local(buffer, LineKind::Info, &text),
+            Action::Error(text) => self.local(buffer, LineKind::Error, &text),
+        }
+    }
+
+    /// Sends text to a channel or user, in as many messages as it needs, and
+    /// shows it.
+    fn say(
+        &mut self,
+        network: NetworkId,
+        buffer: BufferId,
+        target: &str,
+        text: &str,
+        kind: SayKind,
+    ) {
+        if !self.is_online(network) {
+            self.local(buffer, LineKind::Error, NOT_CONNECTED);
+            return;
+        }
+        let Some((nick, userhost)) = self
+            .state
+            .network(network)
+            .map(|n| (n.nick.clone(), n.userhost.clone()))
+        else {
+            return;
+        };
+        let max = input::max_text_bytes(&nick, userhost.as_deref(), target, kind);
+        for chunk in input::split_text(text, max) {
+            let (msg, line_kind) = match kind {
+                SayKind::Message => (Message::privmsg(target, &chunk), LineKind::Message),
+                SayKind::Action => (
+                    Message::privmsg(target, &ctcp::encode("ACTION", &chunk)),
+                    LineKind::Action,
+                ),
+                SayKind::Notice => (Message::notice(target, &chunk), LineKind::Notice),
+            };
+            self.send(network, msg);
+            let changes = self.state.own_message(network, target, &chunk, line_kind);
+            self.apply(changes);
+        }
+    }
+
+    fn open_query(&mut self, network: NetworkId, nick: &str) {
+        let (id, changes) = self.state.open_query(network, nick);
+        self.apply(changes);
+        if let Some(id) = id {
+            self.select_buffer(id);
+            self.w.split.set_show_content(true);
+        }
+    }
+
+    fn open_query_from_list(&mut self, position: u32) {
+        if let (Some(nick), Some(network)) = (self.users.nick_at(position), self.current_network())
+        {
+            self.open_query(network, &nick);
+        }
+    }
+
+    /// Leaves a channel or closes a private conversation.
+    fn close_buffer(&mut self, id: BufferId) {
+        let Some((network, buffer)) = self.state.buffer(id) else {
+            return;
+        };
+        if buffer.kind == BufferKind::Server {
+            return;
+        }
+        let (network, kind, name, joined) =
+            (network.id, buffer.kind, buffer.name.clone(), buffer.joined);
+        if kind == BufferKind::Channel {
+            if joined {
+                self.send(network, Message::new("PART", &[&name]));
+            }
+            self.forget_channel(network, &name);
+        }
+        let next = self.sidebar.neighbor(id, -1).filter(|next| *next != id);
+        let changes = self.state.close_buffer(id);
+        self.apply(changes);
+        if let Some(next) = next {
+            self.select_buffer(next);
+        }
+    }
+
+    /// Joined channels are remembered for the next start.
+    fn on_self_joined(&mut self, network: NetworkId, channel: &str) {
+        let casemapping = self
+            .state
+            .network(network)
+            .map(|n| n.casemapping())
+            .unwrap_or_default();
+        let folded = casemapping.fold(channel);
+        let key = self.join_keys.remove(&(network, folded.clone()));
+        let mut added = false;
+        if let Some(entry) = self.networks.iter_mut().find(|entry| entry.id == network) {
+            let known = entry.config.channels.iter().any(|known| {
+                ChannelJoin::parse(known)
+                    .is_some_and(|known| casemapping.fold(&known.name) == folded)
+            });
+            if !known {
+                entry.config.channels.push(match key {
+                    Some(key) => format!("{channel} {key}"),
+                    None => channel.to_string(),
+                });
+                added = true;
+            }
+        }
+        if added {
+            self.schedule_save();
+        }
+        if self.focus_on_join.remove(&(network, folded))
+            && let Some(id) = self.state.find_buffer(network, channel)
+        {
+            self.select_buffer(id);
+            self.w.split.set_show_content(true);
+        }
+    }
+
+    fn forget_channel(&mut self, network: NetworkId, channel: &str) {
+        let casemapping = self
+            .state
+            .network(network)
+            .map(|n| n.casemapping())
+            .unwrap_or_default();
+        let folded = casemapping.fold(channel);
+        let mut removed = false;
+        if let Some(entry) = self.networks.iter_mut().find(|entry| entry.id == network) {
+            let before = entry.config.channels.len();
+            entry.config.channels.retain(|known| {
+                ChannelJoin::parse(known)
+                    .is_none_or(|known| casemapping.fold(&known.name) != folded)
+            });
+            removed = entry.config.channels.len() != before;
+        }
+        if removed {
+            self.schedule_save();
+        }
+    }
+
+    fn on_entry_key(&mut self, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
+        let plain = !modifiers.intersects(
+            gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK
+                | gdk::ModifierType::SHIFT_MASK,
+        );
+        match key {
+            gdk::Key::Tab if plain => self.complete(),
+            gdk::Key::Up if plain => self.history_back(),
+            gdk::Key::Down if plain => self.history_forward(),
+            gdk::Key::Page_Up if plain => self.chat.scroll_page(-1.0),
+            gdk::Key::Page_Down if plain => self.chat.scroll_page(1.0),
+            _ => {
+                let modifier_only = matches!(
+                    key,
+                    gdk::Key::Shift_L
+                        | gdk::Key::Shift_R
+                        | gdk::Key::Control_L
+                        | gdk::Key::Control_R
+                        | gdk::Key::Alt_L
+                        | gdk::Key::Alt_R
+                );
+                if !modifier_only {
+                    self.completion = None;
+                }
+                return glib::Propagation::Proceed;
+            }
+        }
+        glib::Propagation::Stop
+    }
+
+    fn complete(&mut self) {
+        let text = self.w.entry.text().to_string();
+        let cursor = usize::try_from(self.w.entry.position()).unwrap_or(0);
+        let cycling = self
+            .completion
+            .as_ref()
+            .is_some_and(|completion| completion.result == text);
+        if !cycling {
+            let start = input::word_start(&text, cursor);
+            let prefix: String = text
+                .chars()
+                .skip(start)
+                .take(cursor.saturating_sub(start))
+                .collect();
+            let candidates = self.completion_candidates(&prefix, start == 0);
+            if candidates.is_empty() {
+                self.completion = None;
+                return;
+            }
+            self.completion = Some(Completion {
+                start,
+                end: cursor,
+                original: text,
+                candidates,
+                index: 0,
+                result: String::new(),
+            });
+        } else if let Some(completion) = self.completion.as_mut() {
+            completion.index = (completion.index + 1) % completion.candidates.len();
+        }
+        let Some(completion) = self.completion.as_mut() else {
+            return;
+        };
+        let (result, position) = input::replace_range(
+            &completion.original,
+            completion.start,
+            completion.end,
+            &completion.candidates[completion.index],
+        );
+        completion.result.clone_from(&result);
+        self.w.entry.set_text(&result);
+        self.w
+            .entry
+            .set_position(i32::try_from(position).unwrap_or(-1));
+    }
+
+    fn completion_candidates(&self, prefix: &str, at_line_start: bool) -> Vec<String> {
+        let Some((network, buffer)) = self.current.and_then(|id| self.state.buffer(id)) else {
+            return Vec::new();
+        };
+        let casemapping = network.casemapping();
+        let present: HashSet<String> = buffer
+            .users()
+            .map(|user| casemapping.fold(&user.nick))
+            .collect();
+        // People who spoke recently first, then everyone else by name.
+        let mut nicks: Vec<&str> = buffer
+            .recent_speakers()
+            .filter(|nick| present.contains(&casemapping.fold(nick)))
+            .collect();
+        let mut everyone: Vec<&str> = buffer.users().map(|user| user.nick.as_str()).collect();
+        everyone.sort_by_key(|nick| casemapping.fold(nick));
+        nicks.extend(everyone);
+        if buffer.kind == BufferKind::Query {
+            nicks.push(&buffer.name);
+        }
+        nicks.retain(|nick| !network.is_me(nick));
+        let channels: Vec<&str> = network
+            .buffers()
+            .iter()
+            .filter(|buffer| buffer.kind == BufferKind::Channel)
+            .map(|buffer| buffer.name.as_str())
+            .collect();
+        input::completions(prefix, at_line_start, &nicks, &channels, &network.isupport)
+    }
+
+    fn remember(&mut self, text: String) {
+        if self.history.last() != Some(&text) {
+            self.history.push(text);
+            if self.history.len() > HISTORY {
+                self.history.remove(0);
+            }
+        }
+        self.history_position = None;
+    }
+
+    fn history_back(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let position = match self.history_position {
+            None => {
+                self.draft = self.w.entry.text().to_string();
+                self.history.len() - 1
+            }
+            Some(position) => position.saturating_sub(1),
+        };
+        self.history_position = Some(position);
+        self.set_entry_text(&self.history[position].clone());
+    }
+
+    fn history_forward(&mut self) {
+        let Some(position) = self.history_position else {
+            return;
+        };
+        if position + 1 < self.history.len() {
+            self.history_position = Some(position + 1);
+            self.set_entry_text(&self.history[position + 1].clone());
+        } else {
+            self.history_position = None;
+            self.set_entry_text(&self.draft.clone());
+        }
+    }
+
+    fn set_entry_text(&self, text: &str) {
+        self.w.entry.set_text(text);
+        self.w.entry.set_position(-1);
+    }
+
+    // ----- preferences and settings -----
+
+    fn apply_preferences(&mut self, preferences: &Preferences) {
+        self.chat.set_show_time(preferences.show_timestamps);
+        self.chat.set_show_events(preferences.show_joins_parts);
+        self.w
+            .font_css
+            .load_from_string(&font_css(&preferences.font));
+        // Column widths depend on the font; measure once the new style is in.
+        let weak = self.weak.clone();
+        glib::idle_add_local_once(move || with_app(&weak, (), |app| app.chat.relayout()));
+    }
+
+    fn show_preferences(&mut self) {
+        let weak = self.weak.clone();
+        dialogs::preferences(
+            &self.w.window,
+            &self.config.preferences,
+            self.chat.current_font(),
+            move |preferences| with_app(&weak, (), |app| app.set_preferences(preferences)),
+        );
+    }
+
+    fn set_preferences(&mut self, preferences: Preferences) {
+        self.apply_preferences(&preferences);
+        let stored = &self.config.preferences;
+        self.config.preferences = Preferences {
+            window_width: stored.window_width,
+            window_height: stored.window_height,
+            window_maximized: stored.window_maximized,
+            ..preferences
+        };
+        self.schedule_save();
+    }
+
+    fn schedule_save(&mut self) {
+        if self.save_scheduled {
+            return;
+        }
+        self.save_scheduled = true;
+        let weak = self.weak.clone();
+        glib::timeout_add_local(SAVE_DELAY, move || {
+            let Some(shared) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let Ok(mut app) = shared.try_borrow_mut() else {
+                return glib::ControlFlow::Continue;
+            };
+            app.save_scheduled = false;
+            app.save_now();
+            glib::ControlFlow::Break
+        });
+    }
+
+    fn save_now(&mut self) {
+        self.config.networks = self
+            .networks
+            .iter()
+            .map(|entry| entry.config.clone())
+            .collect();
+        if let Err(err) = self.config.save(&self.config_path) {
+            log::error!("Could not save {}: {err}", self.config_path.display());
+            self.toast(&format!("Settings could not be saved: {err}"));
+        }
+    }
+
+    /// Saves the window size, then says goodbye to every server.
+    fn shutdown(&mut self) {
+        let maximized = self.w.window.is_maximized();
+        if !maximized {
+            let (width, height) = self.w.window.default_size();
+            self.config.preferences.window_width = width;
+            self.config.preferences.window_height = height;
+        }
+        self.config.preferences.window_maximized = maximized;
+        self.save_now();
+
+        let mut tasks = Vec::new();
+        for entry in &mut self.networks {
+            if let Some(handle) = entry.handle.take() {
+                handle.quit(None);
+            }
+            tasks.extend(entry.task.take());
+        }
+        if !tasks.is_empty() {
+            // Give the QUIT messages a moment to reach the servers.
+            let _ = self.runtime.block_on(async move {
+                tokio::time::timeout(Duration::from_millis(1500), async {
+                    for task in tasks {
+                        let _ = task.await;
+                    }
+                })
+                .await
+            });
+        }
+    }
+}
+
+fn build_widgets(
+    application: &adw::Application,
+    chat: &ChatView,
+    sidebar: &Sidebar,
+    users: &UserList,
+) -> Widgets {
+    // Sidebar: networks and conversations.
+    let primary_menu = gio::Menu::new();
+    let section = gio::Menu::new();
+    section.append(Some("_Add Network…"), Some("win.add-network"));
+    primary_menu.append_section(None, &section);
+    let section = gio::Menu::new();
+    section.append(Some("_Preferences"), Some("win.preferences"));
+    section.append(Some("_About Chat App"), Some("win.about"));
+    section.append(Some("_Quit"), Some("app.quit"));
+    primary_menu.append_section(None, &section);
+
+    let add_button = gtk::Button::builder()
+        .icon_name("list-add-symbolic")
+        .tooltip_text("Add Network")
+        .action_name("win.add-network")
+        .build();
+    let primary_button = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("Main Menu")
+        .menu_model(&primary_menu)
+        .primary(true)
+        .build();
+    let sidebar_header = adw::HeaderBar::builder()
+        .title_widget(&adw::WindowTitle::new(APP_NAME, ""))
+        .build();
+    sidebar_header.pack_start(&add_button);
+    sidebar_header.pack_end(&primary_button);
+    let sidebar_scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&sidebar.list)
+        .build();
+    let sidebar_view = adw::ToolbarView::new();
+    sidebar_view.add_top_bar(&sidebar_header);
+    sidebar_view.set_content(Some(&sidebar_scroller));
+    let sidebar_page = adw::NavigationPage::builder()
+        .title(APP_NAME)
+        .tag("sidebar")
+        .child(&sidebar_view)
+        .build();
+
+    // Conversation: header, messages with the user list beside them, input.
+    let title = adw::WindowTitle::new(APP_NAME, "");
+    let users_button = gtk::ToggleButton::builder()
+        .icon_name("system-users-symbolic")
+        .tooltip_text("Show Users")
+        .active(true)
+        .build();
+    let menu_button = gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .tooltip_text("Conversation Menu")
+        .build();
+    let content_header = adw::HeaderBar::builder().title_widget(&title).build();
+    content_header.pack_end(&menu_button);
+    content_header.pack_end(&users_button);
+
+    let users_split = adw::OverlaySplitView::builder()
+        .sidebar_position(gtk::PackType::End)
+        .sidebar(&users.widget)
+        .content(&chat.scroller)
+        .min_sidebar_width(160.0)
+        .max_sidebar_width(230.0)
+        .sidebar_width_fraction(0.2)
+        .build();
+    users_button
+        .bind_property("active", &users_split, "show-sidebar")
+        .bidirectional()
+        .sync_create()
+        .build();
+
+    let nick_button = gtk::Button::builder()
+        .css_classes(["flat", "nick-button"])
+        .tooltip_text("Change your nickname")
+        .visible(false)
+        .build();
+    let entry = gtk::Entry::builder()
+        .hexpand(true)
+        .show_emoji_icon(true)
+        .enable_emoji_completion(true)
+        .build();
+    let input_bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+    input_bar.append(&nick_button);
+    input_bar.append(&entry);
+
+    let chat_view = adw::ToolbarView::builder()
+        .bottom_bar_style(adw::ToolbarStyle::Raised)
+        .build();
+    chat_view.add_top_bar(&content_header);
+    chat_view.set_content(Some(&users_split));
+    chat_view.add_bottom_bar(&input_bar);
+
+    // Shown until the first network is added.
+    let welcome_button = gtk::Button::builder()
+        .label("_Add a Network")
+        .use_underline(true)
+        .halign(gtk::Align::Center)
+        .css_classes(["pill", "suggested-action"])
+        .action_name("win.add-network")
+        .build();
+    let welcome = adw::StatusPage::builder()
+        .icon_name(APP_ID)
+        .title("Welcome to Chat App")
+        .description("Add an IRC network to start chatting.")
+        .child(&welcome_button)
+        .build();
+    let welcome_view = adw::ToolbarView::new();
+    welcome_view.add_top_bar(&adw::HeaderBar::new());
+    welcome_view.set_content(Some(&welcome));
+
+    let stack = gtk::Stack::new();
+    stack.add_named(&welcome_view, Some("welcome"));
+    stack.add_named(&chat_view, Some("chat"));
+    let content_page = adw::NavigationPage::builder()
+        .title(APP_NAME)
+        .tag("content")
+        .child(&stack)
+        .build();
+
+    let split = adw::NavigationSplitView::builder()
+        .sidebar(&sidebar_page)
+        .content(&content_page)
+        .min_sidebar_width(200.0)
+        .max_sidebar_width(280.0)
+        .build();
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&split));
+
+    let window = adw::ApplicationWindow::builder()
+        .application(application)
+        .title(APP_NAME)
+        .width_request(360)
+        .height_request(300)
+        .content(&toasts)
+        .build();
+
+    // Narrow windows show one pane at a time and the user list as an overlay.
+    let medium = adw::Breakpoint::new(
+        adw::BreakpointCondition::parse("max-width: 900sp").expect("valid breakpoint"),
+    );
+    medium.add_setter(&users_split, "collapsed", Some(&true.to_value()));
+    let narrow = adw::Breakpoint::new(
+        adw::BreakpointCondition::parse("max-width: 640sp").expect("valid breakpoint"),
+    );
+    narrow.add_setter(&users_split, "collapsed", Some(&true.to_value()));
+    narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+    window.add_breakpoint(medium);
+    window.add_breakpoint(narrow);
+
+    let font_css = gtk::CssProvider::new();
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &font_css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+
+    Widgets {
+        window,
+        toasts,
+        split,
+        content_page,
+        stack,
+        title,
+        users_split,
+        users_button,
+        menu_button,
+        entry,
+        nick_button,
+        font_css,
+    }
+}
+
+fn connect_signals(shared: &Shared) {
+    let app = shared.borrow();
+    let weak = Rc::downgrade(shared);
+
+    {
+        let weak = weak.clone();
+        app.sidebar.list.connect_row_selected(move |_, row| {
+            let Some(index) = row.map(gtk::ListBoxRow::index) else {
+                return;
+            };
+            with_app(&weak, (), |app| {
+                if let Some(id) = app.sidebar.id_at(index) {
+                    app.select_buffer(id);
+                }
+            });
+        });
+    }
+    {
+        let weak = weak.clone();
+        app.sidebar.list.connect_row_activated(move |_, _| {
+            with_app(&weak, (), |app| app.w.split.set_show_content(true));
+        });
+    }
+    {
+        let weak = weak.clone();
+        app.w
+            .entry
+            .connect_activate(move |_| with_app(&weak, (), App::submit));
+    }
+    {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = weak.clone();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            with_app(&weak, glib::Propagation::Proceed, |app| {
+                app.on_entry_key(key, modifiers)
+            })
+        });
+        app.w.entry.add_controller(keys);
+    }
+    {
+        // Typing while the message view has focus goes to the input.
+        let keys = gtk::EventControllerKey::new();
+        let entry = app.w.entry.clone();
+        keys.connect_key_pressed(move |controller, key, _, modifiers| {
+            forward_typing(controller, &entry, key, modifiers)
+        });
+        app.chat.view.add_controller(keys);
+    }
+    {
+        let weak = weak.clone();
+        app.users.view.connect_activate(move |_, position| {
+            with_app(&weak, (), |app| app.open_query_from_list(position));
+        });
+    }
+    {
+        let entry = app.w.entry.clone();
+        app.w.nick_button.connect_clicked(move |_| {
+            entry.set_text("/nick ");
+            entry.grab_focus();
+            entry.set_position(-1);
+        });
+    }
+    {
+        let weak = weak.clone();
+        app.w.users_button.connect_toggled(move |button| {
+            let active = button.is_active();
+            with_app(&weak, (), |app| app.users_wanted = active);
+        });
+    }
+    {
+        let weak = weak.clone();
+        app.w
+            .window
+            .connect_is_active_notify(move |_| with_app(&weak, (), App::on_focus_change));
+    }
+    {
+        let weak = weak.clone();
+        adw::StyleManager::default().connect_dark_notify(move |manager| {
+            let dark = manager.is_dark();
+            with_app(&weak, (), |app| app.set_dark(dark));
+        });
+    }
+    {
+        let weak = weak.clone();
+        app.chat
+            .view
+            .connect_realize(move |_| with_app(&weak, (), |app| app.chat.relayout()));
+    }
+    {
+        // The window owns the app from here on.
+        let shared = shared.clone();
+        app.w.window.connect_close_request(move |_| {
+            if let Ok(mut app) = shared.try_borrow_mut() {
+                app.shutdown();
+            }
+            glib::Propagation::Proceed
+        });
+    }
+}
+
+fn install_actions(shared: &Shared) {
+    let (window, application) = {
+        let app = shared.borrow();
+        (app.w.window.clone(), app.application.clone())
+    };
+    let weak = Rc::downgrade(shared);
+    let add = |name: &str, run: fn(&mut App)| {
+        let action = gio::SimpleAction::new(name, None);
+        let weak = weak.clone();
+        action.connect_activate(move |_, _| with_app(&weak, (), run));
+        window.add_action(&action);
+    };
+    add("add-network", App::show_add_network);
+    add("edit-network", App::show_edit_network);
+    add("remove-network", App::confirm_remove_network);
+    add("connect-network", |app| {
+        if let Some(id) = app.current_network() {
+            app.connect(id);
+        }
+    });
+    add("disconnect-network", |app| {
+        if let Some(id) = app.current_network() {
+            app.disconnect(id, None);
+        }
+    });
+    add("reconnect-network", |app| {
+        if let Some(id) = app.current_network() {
+            app.reconnect(id);
+        }
+    });
+    add("close-buffer", |app| {
+        if let Some(id) = app.current {
+            app.close_buffer(id);
+        }
+    });
+    add("clear-buffer", |app| {
+        if let Some(id) = app.current {
+            app.chat.clear(id);
+        }
+    });
+    add("next-buffer", |app| app.cycle_buffer(1));
+    add("previous-buffer", |app| app.cycle_buffer(-1));
+    add("focus-entry", |app| {
+        app.w.entry.grab_focus();
+    });
+    add("preferences", App::show_preferences);
+    add("about", |app| dialogs::about(&app.w.window));
+
+    let quit = gio::SimpleAction::new("quit", None);
+    {
+        let application = application.clone();
+        quit.connect_activate(move |_, _| {
+            for window in application.windows() {
+                window.close();
+            }
+        });
+    }
+    application.add_action(&quit);
+
+    // Clicking a notification opens its conversation.
+    let open = gio::SimpleAction::new("open-buffer", Some(glib::VariantTy::UINT64));
+    open.connect_activate(move |_, parameter| {
+        let Some(id) = parameter.and_then(glib::Variant::get::<u64>) else {
+            return;
+        };
+        with_app(&weak, (), |app| {
+            app.w.window.present();
+            app.select_buffer(BufferId(id));
+            app.w.split.set_show_content(true);
+        });
+    });
+    application.add_action(&open);
+
+    for (action, accels) in [
+        ("app.quit", &["<Control>q"][..]),
+        ("win.add-network", &["<Control>n"]),
+        ("win.preferences", &["<Control>comma"]),
+        ("win.close-buffer", &["<Control>w"]),
+        ("win.next-buffer", &["<Alt>Down", "<Control>Page_Down"]),
+        ("win.previous-buffer", &["<Alt>Up", "<Control>Page_Up"]),
+        ("win.focus-entry", &["<Control>l"]),
+    ] {
+        application.set_accels_for_action(action, accels);
+    }
+}
+
+/// Moves a typed character from the message view to the input box.
+fn forward_typing(
+    controller: &gtk::EventControllerKey,
+    entry: &gtk::Entry,
+    key: gdk::Key,
+    modifiers: gdk::ModifierType,
+) -> glib::Propagation {
+    let shortcut = modifiers.intersects(
+        gdk::ModifierType::CONTROL_MASK
+            | gdk::ModifierType::ALT_MASK
+            | gdk::ModifierType::SUPER_MASK,
+    );
+    let printable = key.to_unicode().is_some_and(|c| !c.is_control());
+    if shortcut || !printable {
+        return glib::Propagation::Proceed;
+    }
+    entry.grab_focus_without_selecting();
+    let target = entry
+        .delegate()
+        .and_then(|delegate| delegate.dynamic_cast::<gtk::Widget>().ok());
+    match target {
+        Some(target) if controller.forward(&target) => glib::Propagation::Stop,
+        _ => glib::Propagation::Proceed,
+    }
+}
+
+fn conversation_menu(kind: Option<BufferKind>) -> gio::Menu {
+    let menu = gio::Menu::new();
+    let connection = gio::Menu::new();
+    connection.append(Some("_Connect"), Some("win.connect-network"));
+    connection.append(Some("_Disconnect"), Some("win.disconnect-network"));
+    connection.append(Some("_Reconnect"), Some("win.reconnect-network"));
+    menu.append_section(None, &connection);
+    let network = gio::Menu::new();
+    network.append(Some("_Edit Network…"), Some("win.edit-network"));
+    network.append(Some("Re_move Network…"), Some("win.remove-network"));
+    menu.append_section(None, &network);
+    let conversation = gio::Menu::new();
+    conversation.append(Some("C_lear Messages"), Some("win.clear-buffer"));
+    match kind {
+        Some(BufferKind::Channel) => {
+            conversation.append(Some("_Leave Channel"), Some("win.close-buffer"))
+        }
+        Some(BufferKind::Query) => {
+            conversation.append(Some("Close _Conversation"), Some("win.close-buffer"))
+        }
+        _ => {}
+    }
+    menu.append_section(None, &conversation);
+    menu
+}
+
+fn notification_id(buffer: BufferId) -> String {
+    format!("conversation-{}", buffer.0)
+}
+
+/// Whether the new settings change how the app connects or logs in.
+fn connection_changed(old: &NetworkConfig, new: &NetworkConfig) -> bool {
+    let comparable = NetworkConfig {
+        name: new.name.clone(),
+        channels: new.channels.clone(),
+        autoconnect: new.autoconnect,
+        ..old.clone()
+    };
+    comparable != *new
+}
+
+/// A first nickname suggestion, from the login name.
+fn default_nick() -> String {
+    let login = glib::user_name().to_string_lossy().into_owned();
+    let nick: String = login
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(16)
+        .collect();
+    match nick.chars().next() {
+        Some(first) if first.is_ascii_alphabetic() => nick,
+        _ => format!("chatter{}", std::process::id() % 1000),
+    }
+}
+
+/// CSS that applies the chosen message font.
+fn font_css(font: &str) -> String {
+    if font.trim().is_empty() {
+        return String::new();
+    }
+    let description = pango::FontDescription::from_string(font);
+    let mut rules = Vec::new();
+    if let Some(family) = description.family() {
+        rules.push(format!(
+            "font-family: \"{}\";",
+            family.replace(['"', '\\'], "")
+        ));
+    }
+    if description.size() > 0 {
+        let size = f64::from(description.size()) / f64::from(pango::SCALE);
+        let unit = if description.is_size_absolute() {
+            "px"
+        } else {
+            "pt"
+        };
+        rules.push(format!("font-size: {size}{unit};"));
+    }
+    rules.push(format!(
+        "font-weight: {};",
+        description.weight().into_glib()
+    ));
+    if description.style() == pango::Style::Italic {
+        rules.push("font-style: italic;".to_string());
+    }
+    format!(".chat-view {{ {} }}", rules.join(" "))
+}

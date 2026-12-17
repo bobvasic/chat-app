@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#62a0ea"/>
+      <stop offset="1" stop-color="#1c71d8"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e6e6e3"/>
+    </linearGradient>
+  </defs>
+  <path d="M30 20H74A18 18 0 0 1 92 38V62A18 18 0 0 1 74 80H46L28 96L30 80A18 18 0 0 1 12 62V38A18 18 0 0 1 30 20Z" fill="#1a5fb4"/>
+  <path d="M30 16H74A18 18 0 0 1 92 34V58A18 18 0 0 1 74 76H46L28 92L30 76A18 18 0 0 1 12 58V34A18 18 0 0 1 30 16Z" fill="url(#back)"/>
+  <path d="M56 52H100A16 16 0 0 1 116 68V92A16 16 0 0 1 100 108H98L104 122L86 108H56A16 16 0 0 1 40 92V68A16 16 0 0 1 56 52Z" fill="#c0bfbc"/>
+  <path d="M56 48H100A16 16 0 0 1 116 64V88A16 16 0 0 1 100 104H98L104 118L86 104H56A16 16 0 0 1 40 88V64A16 16 0 0 1 56 48Z" fill="url(#front)"/>
+  <g fill="none" stroke="#1c71d8" stroke-width="6" stroke-linecap="round">
+    <path d="M72 62L68 90M86 62L82 90M62 70H93M59 82H90"/>
+  </g>
+</svg>

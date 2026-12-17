@@ -1,0 +1,377 @@
+//! Drives the real connection task against a scripted local server.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chat_app::NetworkId;
+use chat_app::irc::Message;
+use chat_app::net::{
+    ChannelJoin, ConnectionConfig, NetEvent, ReconnectPolicy, Registration, Sasl, ServerAddress,
+    spawn,
+};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadHalf, WriteHalf,
+};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::time::timeout;
+use tokio_rustls::rustls;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+type Events = UnboundedReceiver<(NetworkId, NetEvent)>;
+
+/// The server end of one connection.
+struct FakeServer<S> {
+    lines: Lines<BufReader<ReadHalf<S>>>,
+    writer: WriteHalf<S>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> FakeServer<S> {
+    fn new(stream: S) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            lines: BufReader::new(reader).lines(),
+            writer,
+        }
+    }
+
+    async fn expect(&mut self, wanted: &str) {
+        let line = timeout(WAIT, self.lines.next_line())
+            .await
+            .expect("timed out waiting for the client")
+            .expect("could not read from the client")
+            .expect("the client closed the connection");
+        assert_eq!(line, wanted);
+    }
+
+    async fn send(&mut self, line: &str) {
+        self.writer
+            .write_all(format!("{line}\r\n").as_bytes())
+            .await
+            .expect("could not write to the client");
+    }
+}
+
+fn config(host: &str, port: u16, tls: bool, accept_invalid_certs: bool) -> ConnectionConfig {
+    ConnectionConfig {
+        address: ServerAddress {
+            host: host.into(),
+            port,
+            tls,
+            accept_invalid_certs,
+        },
+        registration: Registration {
+            nick: "tester".into(),
+            username: "tester".into(),
+            realname: "Test User".into(),
+            password: None,
+            sasl: None,
+            channels: vec![ChannelJoin::parse("#test").unwrap()],
+        },
+        reconnect: ReconnectPolicy {
+            initial: Duration::from_millis(50),
+            max: Duration::from_millis(100),
+        },
+        quit_message: "Testing".into(),
+    }
+}
+
+async fn listen() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+async fn wait_for(events: &mut Events, wanted: impl Fn(&NetEvent) -> bool) -> NetEvent {
+    loop {
+        let (_, event) = timeout(WAIT, events.recv())
+            .await
+            .expect("timed out waiting for an event")
+            .expect("the event channel closed");
+        if wanted(&event) {
+            return event;
+        }
+    }
+}
+
+fn is_final(event: &NetEvent) -> bool {
+    matches!(
+        event,
+        NetEvent::Disconnected {
+            reconnect_in: None,
+            ..
+        }
+    )
+}
+
+#[tokio::test]
+async fn registers_joins_answers_pings_and_quits() {
+    let (listener, port) = listen().await;
+    let (events_tx, mut events) = unbounded_channel();
+    let (handle, task) = spawn(
+        &tokio::runtime::Handle::current(),
+        7,
+        config("127.0.0.1", port, false, false),
+        events_tx,
+    );
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut server = FakeServer::new(stream);
+
+    server.expect("CAP LS 302").await;
+    server.expect("NICK tester").await;
+    server.expect("USER tester 0 * :Test User").await;
+    server
+        .send(":irc.test CAP * LS :multi-prefix server-time unknown-cap")
+        .await;
+    server.expect("CAP REQ :multi-prefix server-time").await;
+    server
+        .send(":irc.test CAP tester ACK :multi-prefix server-time")
+        .await;
+    server.expect("CAP END").await;
+    server
+        .send(":irc.test 433 * tester :Nickname is already in use")
+        .await;
+    server.expect("NICK tester_").await;
+    server
+        .send(":irc.test 001 tester_ :Welcome to the test network")
+        .await;
+    server.expect("JOIN #test").await;
+    server.send("PING :token123").await;
+    server.expect("PONG token123").await;
+
+    let registered = wait_for(&mut events, |event| {
+        matches!(event, NetEvent::Registered { .. })
+    })
+    .await;
+    assert_eq!(
+        registered,
+        NetEvent::Registered {
+            nick: "tester_".into()
+        }
+    );
+    let welcome = wait_for(
+        &mut events,
+        |event| matches!(event, NetEvent::Message(msg) if msg.command == "001"),
+    )
+    .await;
+    let NetEvent::Message(welcome) = welcome else {
+        unreachable!()
+    };
+    assert_eq!(welcome.source_nick(), Some("irc.test"));
+
+    assert!(handle.send(Message::privmsg("#test", "hello world")));
+    server.expect("PRIVMSG #test :hello world").await;
+
+    handle.quit(Some("Bye now".into()));
+    server.expect("QUIT :Bye now").await;
+    drop(server);
+    timeout(WAIT, task).await.unwrap().unwrap();
+    wait_for(&mut events, is_final).await;
+    assert!(handle.is_closed());
+}
+
+#[tokio::test]
+async fn reconnects_and_rejoins_channels() {
+    let (listener, port) = listen().await;
+    let (events_tx, mut events) = unbounded_channel();
+    let (handle, task) = spawn(
+        &tokio::runtime::Handle::current(),
+        1,
+        config("127.0.0.1", port, false, false),
+        events_tx,
+    );
+
+    // A server without capability support.
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut server = FakeServer::new(stream);
+    server.expect("CAP LS 302").await;
+    server.expect("NICK tester").await;
+    server.expect("USER tester 0 * :Test User").await;
+    server
+        .send(":irc.test 421 tester CAP :Unknown command")
+        .await;
+    server.send(":irc.test 001 tester :Welcome").await;
+    server.expect("JOIN #test").await;
+    server.send(":tester!t@test JOIN #test").await;
+    server.send(":tester!t@test JOIN #more").await;
+    server.send("ERROR :Closing link (testing)").await;
+    // Make sure both JOINs were read before the connection drops.
+    wait_for(
+        &mut events,
+        |event| matches!(event, NetEvent::Message(msg) if msg.command == "ERROR"),
+    )
+    .await;
+    drop(server);
+
+    let lost = wait_for(&mut events, |event| {
+        matches!(event, NetEvent::Disconnected { .. })
+    })
+    .await;
+    let NetEvent::Disconnected {
+        reason,
+        reconnect_in,
+    } = lost
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        reason,
+        "Server closed the connection: Closing link (testing)"
+    );
+    assert_eq!(reconnect_in, Some(Duration::from_millis(50)));
+
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut server = FakeServer::new(stream);
+    server.expect("CAP LS 302").await;
+    server.expect("NICK tester").await;
+    server.expect("USER tester 0 * :Test User").await;
+    server.send(":irc.test 001 tester :Welcome back").await;
+    server.expect("JOIN #test,#more").await;
+
+    handle.quit(None);
+    server.expect("QUIT Testing").await;
+    drop(server);
+    timeout(WAIT, task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn logs_in_with_sasl() {
+    let (listener, port) = listen().await;
+    let (events_tx, _events) = unbounded_channel();
+    let mut settings = config("127.0.0.1", port, false, false);
+    settings.registration.sasl = Some(Sasl {
+        account: "tester".into(),
+        password: "s3cret".into(),
+    });
+    settings.registration.password = Some("serverpass".into());
+    let (handle, task) = spawn(&tokio::runtime::Handle::current(), 2, settings, events_tx);
+
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut server = FakeServer::new(stream);
+    server.expect("CAP LS 302").await;
+    server.expect("PASS serverpass").await;
+    server.expect("NICK tester").await;
+    server.expect("USER tester 0 * :Test User").await;
+    server.send(":irc.test CAP * LS * :multi-prefix").await;
+    server.send(":irc.test CAP * LS :sasl=PLAIN,EXTERNAL").await;
+    server.expect("CAP REQ :multi-prefix sasl").await;
+    server
+        .send(":irc.test CAP tester ACK :multi-prefix sasl")
+        .await;
+    server.expect("AUTHENTICATE PLAIN").await;
+    server.send("AUTHENTICATE +").await;
+    server
+        .expect("AUTHENTICATE dGVzdGVyAHRlc3RlcgBzM2NyZXQ=")
+        .await;
+    server
+        .send(":irc.test 900 tester tester!t@test tester :You are now logged in as tester")
+        .await;
+    server
+        .send(":irc.test 903 tester :SASL authentication successful")
+        .await;
+    server.expect("CAP END").await;
+
+    handle.quit(None);
+    server.expect("QUIT Testing").await;
+    drop(server);
+    timeout(WAIT, task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_works_while_still_connecting() {
+    let (listener, port) = listen().await;
+    let (events_tx, mut events) = unbounded_channel();
+    // TLS to a server that never answers the handshake.
+    let (handle, task) = spawn(
+        &tokio::runtime::Handle::current(),
+        3,
+        config("127.0.0.1", port, true, false),
+        events_tx,
+    );
+    let (_stream, _) = listener.accept().await.unwrap();
+    handle.quit(None);
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for(&mut events, is_final).await;
+}
+
+fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key)
+        .unwrap();
+    tokio_rustls::TlsAcceptor::from(Arc::new(server_config))
+}
+
+#[tokio::test]
+async fn refuses_unknown_certificates_by_default() {
+    let acceptor = tls_acceptor();
+    let (listener, port) = listen().await;
+    let (events_tx, mut events) = unbounded_channel();
+    let (handle, task) = spawn(
+        &tokio::runtime::Handle::current(),
+        4,
+        config("localhost", port, true, false),
+        events_tx,
+    );
+    let (stream, _) = listener.accept().await.unwrap();
+    assert!(acceptor.accept(stream).await.is_err());
+
+    let lost = wait_for(&mut events, |event| {
+        matches!(event, NetEvent::Disconnected { .. })
+    })
+    .await;
+    let NetEvent::Disconnected {
+        reason,
+        reconnect_in,
+    } = lost
+    else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains("certificate"),
+        "unexpected reason: {reason}"
+    );
+    assert!(reason.contains("Accept invalid certificates"));
+    assert!(reconnect_in.is_some());
+
+    handle.quit(None);
+    timeout(WAIT, task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn accepts_self_signed_certificates_when_allowed() {
+    let acceptor = tls_acceptor();
+    let (listener, port) = listen().await;
+    let (events_tx, mut events) = unbounded_channel();
+    let (handle, task) = spawn(
+        &tokio::runtime::Handle::current(),
+        5,
+        config("localhost", port, true, true),
+        events_tx,
+    );
+    let (stream, _) = listener.accept().await.unwrap();
+    let stream = acceptor.accept(stream).await.unwrap();
+    let mut server = FakeServer::new(stream);
+    server.expect("CAP LS 302").await;
+    let connected = wait_for(&mut events, |event| {
+        matches!(event, NetEvent::Connected { .. })
+    })
+    .await;
+    assert!(matches!(connected, NetEvent::Connected { tls: true, .. }));
+
+    handle.quit(None);
+    server.expect("NICK tester").await;
+    server.expect("USER tester 0 * :Test User").await;
+    server.expect("QUIT Testing").await;
+    drop(server);
+    timeout(WAIT, task).await.unwrap().unwrap();
+}

@@ -3,7 +3,7 @@ name = "chat-app"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
-description = "A desktop IRC client for Linux"
+description = "A desktop IRC client for Linux, Mac and Windows"
 repository = "https://github.com/bobvasic/chat-app"
 license = "ISC"
 publish = false
@@ -43,9 +43,32 @@ webpki-roots = "1"
 [build-dependencies]
 glib-build-tools = "0.22"
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [profile.release]
 lto = "thin"
 strip = true
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+
+# The Ubuntu and Debian package, built with `cargo deb`.
+[package.metadata.deb]
+name = "chat-app"
+maintainer = "Bob Vasic <17962121+bobvasic@users.noreply.github.com>"
+copyright = "2026 Bob Vasic"
+extended-description = """\
+A fast, native IRC client: several networks at once, encrypted connections, \
+account logins, chat history and members-only networks."""
+section = "net"
+priority = "optional"
+# The SVG image loader draws the app's color icon.
+depends = "$auto, librsvg2-common"
+assets = [
+    ["target/release/chat-app", "usr/bin/", "755"],
+    ["data/io.github.bobvasic.ChatApp.desktop", "usr/share/applications/", "644"],
+    ["data/io.github.bobvasic.ChatApp.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["data/icons/hicolor/scalable/apps/io.github.bobvasic.ChatApp.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["data/icons/hicolor/symbolic/apps/io.github.bobvasic.ChatApp-symbolic.svg", "usr/share/icons/hicolor/symbolic/apps/", "644"],
+]

@@ -1,0 +1,239 @@
+name: Release
+
+# Builds Chat App for Windows, Mac and Linux, opens each build once to make
+# sure it starts, and publishes them when a version tag (v1.2.3) is pushed.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - packaging/**
+      - .github/workflows/release.yml
+      - build.rs
+      - src/main.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-ntldd
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+
+      - name: Build
+        shell: msys2 {0}
+        run: cargo build --release --locked
+
+      - name: Gather the app's files
+        shell: msys2 {0}
+        run: packaging/windows/bundle.sh
+
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $match = Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1
+          $env:CHAT_APP_VERSION = $match.Matches[0].Groups[1].Value
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\windows\chat-app.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install and open it
+        shell: pwsh
+        run: packaging\windows\smoke-test.ps1
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows
+          path: |
+            dist/ChatApp-Windows-Setup.exe
+            dist/screenshot-windows.png
+          if-no-files-found: ignore
+
+  # Macs with an Apple chip. The libraries aren't published ready-built for
+  # Intel Macs any more, and building them all from source takes hours.
+  mac:
+    name: Mac
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the libraries
+        env:
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install pkgconf gtk4 libadwaita librsvg adwaita-icon-theme dylibbundler
+
+      - name: Set up the toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Make the app and its disk image
+        run: packaging/macos/bundle.sh ChatApp-Mac-Apple-Silicon.dmg
+
+      - name: Install and open it
+        run: packaging/macos/smoke-test.sh dist/ChatApp-Mac-Apple-Silicon.dmg dist/screenshot-mac.png
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mac
+          path: |
+            dist/ChatApp-Mac-Apple-Silicon.dmg
+            dist/screenshot-mac.png
+          if-no-files-found: ignore
+
+  deb:
+    name: Linux (Ubuntu and Debian)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev xvfb imagemagick dbus
+
+      - name: Set up the toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo install cargo-deb --locked
+
+      - name: Build the package
+        run: cargo deb --locked --output dist/ChatApp-Linux-amd64.deb
+
+      - name: Install and open it
+        run: |
+          sudo apt-get install -y ./dist/ChatApp-Linux-amd64.deb
+          packaging/linux/smoke-test.sh dist/screenshot-linux-deb.png chat-app
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: linux-deb
+          path: |
+            dist/ChatApp-Linux-amd64.deb
+            dist/screenshot-linux-deb.png
+          if-no-files-found: ignore
+
+  # In the ready-made build container, which carries a current build tool and
+  # the SDK. The SDK isn't updated there (that fails across the container's
+  # file systems); only the Rust extension it lacks is added.
+  flatpak:
+    name: Linux (any distribution)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Add the Rust extension
+        run: |
+          flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak info org.freedesktop.Sdk.Extension.rust-stable//26.08 > /dev/null 2>&1 \
+            || flatpak install -y --noninteractive flathub org.freedesktop.Sdk.Extension.rust-stable//26.08
+
+      - name: Build the package
+        run: |
+          flatpak-builder --disable-rofiles-fuse --force-clean \
+            --repo=dist/repo dist/build packaging/linux/io.github.bobvasic.ChatApp.yml
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            dist/repo dist/ChatApp-Linux.flatpak io.github.bobvasic.ChatApp
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-flatpak
+          path: dist/ChatApp-Linux.flatpak
+
+  flatpak-opens:
+    name: Linux (any distribution) opens
+    needs: flatpak
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: linux-flatpak
+          path: dist
+
+      - name: Install it
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak xvfb imagemagick dbus
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive dist/ChatApp-Linux.flatpak
+
+      - name: Open it
+        run: packaging/linux/smoke-test.sh dist/screenshot-linux-flatpak.png flatpak run io.github.bobvasic.ChatApp
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: linux-flatpak-screenshot
+          path: dist/screenshot-linux-flatpak.png
+          if-no-files-found: ignore
+
+  publish:
+    name: Publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, mac, deb, flatpak, flatpak-opens]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Chat App ${GITHUB_REF_NAME#v}" \
+            --notes-file packaging/release-notes.md \
+            dist/ChatApp-Windows-Setup.exe \
+            dist/ChatApp-Mac-Apple-Silicon.dmg \
+            dist/ChatApp-Linux-amd64.deb \
+            dist/ChatApp-Linux.flatpak

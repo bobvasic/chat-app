@@ -1,0 +1,44 @@
+# The universal Linux package. The release workflow builds it with
+# flatpak-builder into a single file that installs on any distribution.
+id: io.github.bobvasic.ChatApp
+runtime: org.gnome.Platform
+runtime-version: "51"
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: chat-app
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  # Dependencies download while building; this package isn't built offline.
+  build-args:
+    - --share=network
+  env:
+    CARGO_HOME: /run/build/chat-app/cargo
+modules:
+  - name: chat-app
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --locked
+      - install -Dm755 target/release/chat-app -t /app/bin
+      - install -Dm644 data/io.github.bobvasic.ChatApp.desktop -t /app/share/applications
+      - install -Dm644 data/io.github.bobvasic.ChatApp.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 data/icons/hicolor/scalable/apps/io.github.bobvasic.ChatApp.svg -t /app/share/icons/hicolor/scalable/apps
+      - install -Dm644 data/icons/hicolor/symbolic/apps/io.github.bobvasic.ChatApp-symbolic.svg -t /app/share/icons/hicolor/symbolic/apps
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - .git
+          - .flatpak-builder
+          - flatpak_app
+          - repo
+          - target
+          - dist
+          - cloud
+          - docs

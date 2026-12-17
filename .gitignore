@@ -1,4 +1,8 @@
 /target
+# Packages made by packaging/ and the release workflow.
+/dist
+/.flatpak-builder
+/flatpak_app
 /cloud/target
 /cloud/build
 /cloud/dist

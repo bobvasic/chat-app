@@ -1058,10 +1058,12 @@ impl App {
     }
 
     fn on_entry_key(&mut self, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
+        // META is Cmd on a Mac.
         let plain = !modifiers.intersects(
             gdk::ModifierType::CONTROL_MASK
                 | gdk::ModifierType::ALT_MASK
                 | gdk::ModifierType::SUPER_MASK
+                | gdk::ModifierType::META_MASK
                 | gdk::ModifierType::SHIFT_MASK,
         );
         match key {
@@ -2115,13 +2117,14 @@ fn install_actions(shared: &Shared) {
     application.add_action(&open);
 
     for (action, accels) in [
-        ("app.quit", &["<Control>q"][..]),
-        ("win.add-network", &["<Control>n"]),
-        ("win.preferences", &["<Control>comma"]),
-        ("win.close-buffer", &["<Control>w"]),
-        ("win.next-buffer", &["<Alt>Down", "<Control>Page_Down"]),
-        ("win.previous-buffer", &["<Alt>Up", "<Control>Page_Up"]),
-        ("win.focus-entry", &["<Control>l"]),
+        // <Primary> is Ctrl, or Cmd on a Mac.
+        ("app.quit", &["<Primary>q"][..]),
+        ("win.add-network", &["<Primary>n"]),
+        ("win.preferences", &["<Primary>comma"]),
+        ("win.close-buffer", &["<Primary>w"]),
+        ("win.next-buffer", &["<Alt>Down", "<Primary>Page_Down"]),
+        ("win.previous-buffer", &["<Alt>Up", "<Primary>Page_Up"]),
+        ("win.focus-entry", &["<Primary>l"]),
     ] {
         application.set_accels_for_action(action, accels);
     }
@@ -2137,7 +2140,8 @@ fn forward_typing(
     let shortcut = modifiers.intersects(
         gdk::ModifierType::CONTROL_MASK
             | gdk::ModifierType::ALT_MASK
-            | gdk::ModifierType::SUPER_MASK,
+            | gdk::ModifierType::SUPER_MASK
+            | gdk::ModifierType::META_MASK,
     );
     let printable = key.to_unicode().is_some_and(|c| !c.is_control());
     if shortcut || !printable {

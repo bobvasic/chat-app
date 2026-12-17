@@ -1,6 +1,6 @@
 # Chat App
 
-A fast, native IRC client for the Linux desktop.
+A fast, native IRC client for Linux, Mac and Windows.
 
 ![Chat App in a busy channel](docs/screenshots/channel-light.png)
 
@@ -24,6 +24,25 @@ A fast, native IRC client for the Linux desktop.
 
 ## Install
 
+Download Chat App from the [latest release](https://github.com/bobvasic/chat-app/releases/latest):
+
+| Computer | File |
+| --- | --- |
+| Windows 10 or 11 | `ChatApp-Windows-Setup.exe` |
+| Mac with an Apple chip, macOS 15 or later | `ChatApp-Mac-Apple-Silicon.dmg` |
+| Mac with an Intel processor, macOS 15 or later | `ChatApp-Mac-Intel.dmg` |
+| Ubuntu 24.04+, Debian 13+, Linux Mint 22+ | `ChatApp-Linux-amd64.deb` |
+| Any other Linux | `ChatApp-Linux.flatpak` |
+
+- **Windows:** open the installer. If Windows says it protected your PC, choose **More info**, then **Run anyway**.
+- **Mac:** open the disk image and drag Chat App onto Applications. The first time you open it, macOS may say it can't check the app: open **System Settings → Privacy & Security** and choose **Open Anyway**.
+- **Ubuntu, Debian, Mint:** open the file to install it, or run `sudo apt install ./ChatApp-Linux-amd64.deb`.
+- **Other Linux:** open the file with your software center, or run `flatpak install ChatApp-Linux.flatpak`.
+
+Each release is built and opened once on every system before it is published (see [`packaging/`](packaging/) and the release workflow); pushing a tag such as `v0.2.0` makes a new one.
+
+### Build it yourself on Linux
+
 1. Install the build tools and libraries (this asks for your password):
 
    ```sh
@@ -46,7 +65,7 @@ To try it without installing, run `cargo run --release`.
 
 With the cloud service set up (see below), press **Join the Chat App Network** on the welcome page or in the main menu. Chat App adds the network, connects with your user name as nickname and opens `#chat-app`.
 
-For any other network, press **Add a Network** (or <kbd>Ctrl</kbd>+<kbd>N</kbd>), enter the server address and a nickname, and list the channels you want to join. The address is a server name such as `irc.libera.chat`, or a full `wss://` address for servers you reach over WebSocket. If your nickname is registered, or the network is for members only, fill in the account name and password (for a private network, your access key) so Chat App logs you in when it connects. If you leave them out, or the server doesn't accept them, the conversation shows why and a **Log In** button where you enter them.
+For any other network, press **Add a Network** (or <kbd>Ctrl</kbd>+<kbd>N</kbd>, <kbd>⌘</kbd>+<kbd>N</kbd> on a Mac), enter the server address and a nickname, and list the channels you want to join. The address is a server name such as `irc.libera.chat`, or a full `wss://` address for servers you reach over WebSocket. If your nickname is registered, or the network is for members only, fill in the account name and password (for a private network, your access key) so Chat App logs you in when it connects. If you leave them out, or the server doesn't accept them, the conversation shows why and a **Log In** button where you enter them.
 
 Right-click a network in the sidebar to connect, disconnect or reconnect it, edit it, or remove it from Chat App; right-click a channel or private conversation to clear its messages, leave or close it. These menus act on the row you click, whichever conversation is open. Two networks with the same name, like two accounts on one server, are told apart by nickname.
 
@@ -91,6 +110,8 @@ Type these in the message box. Anything else that starts with `/`, such as `/mot
 | `/help` | List the commands |
 
 ## Keyboard shortcuts
+
+On a Mac, use <kbd>⌘</kbd> where this table says <kbd>Ctrl</kbd>.
 
 | Keys | Action |
 | --- | --- |

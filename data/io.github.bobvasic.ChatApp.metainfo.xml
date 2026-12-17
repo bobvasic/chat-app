@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.bobvasic.ChatApp</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>ISC</project_license>
+  <name>Chat App</name>
+  <summary>Chat on IRC networks</summary>
+  <developer id="io.github.bobvasic">
+    <name>Bob Vasic</name>
+  </developer>
+  <description>
+    <p>
+      A fast, native IRC client. Chat on several networks at once, with
+      encrypted connections and logins to your account.
+    </p>
+    <ul>
+      <li>Join the Chat App network in one click</li>
+      <li>Members-only networks with personal access keys</li>
+      <li>Chat history on networks that keep it, so nothing is missed</li>
+      <li>Reconnects by itself and rejoins your channels</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.bobvasic.ChatApp.desktop</launchable>
+  <url type="homepage">https://github.com/bobvasic/chat-app</url>
+  <url type="bugtracker">https://github.com/bobvasic/chat-app/issues</url>
+  <provides>
+    <binary>chat-app</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+  </content_rating>
+  <releases>
+    <release version="0.1.0" date="2026-12-17"/>
+  </releases>
+</component>

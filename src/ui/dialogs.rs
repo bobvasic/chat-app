@@ -622,7 +622,7 @@ pub fn about(parent: &impl IsA<gtk::Widget>) {
         .application_icon(APP_ID)
         .version(VERSION)
         .developer_name("Bob Vasic")
-        .comments("A desktop IRC client for Linux.")
+        .comments("A desktop IRC client for Linux, Mac and Windows.")
         .website("https://github.com/bobvasic/chat-app")
         .issue_url("https://github.com/bobvasic/chat-app/issues")
         .build();

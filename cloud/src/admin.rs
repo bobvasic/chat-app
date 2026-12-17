@@ -1,7 +1,7 @@
 //! The owner dashboard: requests, AI cost, speed, errors and devices on one
 //! page, with forms to add and revoke device tokens. Plain HTML, no scripts.
 
-use crate::store::{Stats, Totals, format_utc, neurons_to_usd};
+use crate::store::{DayRow, Stats, Totals, format_utc, neurons_to_usd};
 
 pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -27,6 +27,23 @@ fn usd(neurons: f64) -> String {
     } else {
         format!("${dollars:.2}")
     }
+}
+
+/// The last `count` days up to `now`, oldest first, with each day's requests
+/// and neurons (zero for days without requests).
+fn last_days(days: &[DayRow], now: i64, count: i64) -> Vec<(String, i64, f64)> {
+    (0..count)
+        .rev()
+        .map(|back| {
+            let day = format_utc(now - back * 86_400)[..10].to_string();
+            let found = days.iter().find(|row| row.day == day);
+            (
+                day,
+                found.map_or(0, |row| row.requests),
+                found.map_or(0.0, |row| row.neurons),
+            )
+        })
+        .collect()
 }
 
 fn card(label: &str, value: &str, note: &str) -> String {
@@ -100,27 +117,30 @@ pub fn page(
     body.push_str(&window_cards("Last 7 days", &stats.week));
     body.push_str(&window_cards("Last 30 days", &stats.month));
 
-    // Requests per day, as bars.
+    // Requests per day, as bars: always the last 14 days, quiet days included.
     body.push_str("<h2>Daily requests (14 days)</h2>");
     if stats.days.is_empty() {
         body.push_str("<p class=empty>No requests yet.</p>");
     } else {
-        let max = stats
-            .days
+        let days = last_days(&stats.days, now, 14);
+        let max = days
             .iter()
-            .map(|day| day.requests)
+            .map(|(_, requests, _)| *requests)
             .max()
             .unwrap_or(1)
             .max(1);
         body.push_str("<div class=bars>");
-        for day in &stats.days {
-            let height = (day.requests as f64 / max as f64 * 100.0).max(2.0);
+        for (day, requests, neurons) in &days {
+            let height = if *requests == 0 {
+                0.0
+            } else {
+                (*requests as f64 / max as f64 * 100.0).max(3.0)
+            };
             body.push_str(&format!(
-                "<div class=bar title=\"{} · {} requests · {}\"><span style=\"height:{height:.0}%\"></span><em>{}</em></div>",
-                escape(&day.day),
-                day.requests,
-                usd(day.neurons),
-                escape(day.day.get(5..).unwrap_or(&day.day))
+                "<div class=bar title=\"{} · {requests} requests · {}\"><span style=\"height:{height:.0}%\"></span><em>{}</em></div>",
+                escape(day),
+                usd(*neurons),
+                escape(day.get(5..).unwrap_or(day))
             ));
         }
         body.push_str("</div>");
@@ -255,6 +275,24 @@ button.danger{background:var(--bad)}
 mod tests {
     use super::*;
     use crate::store::{DeviceRow, FeatureRow, RecentRow};
+
+    #[test]
+    fn fills_in_quiet_days() {
+        let days = vec![DayRow {
+            day: "2026-12-16".into(),
+            requests: 5,
+            neurons: 2.0,
+        }];
+        // 2026-12-17 12:00 UTC
+        let filled = last_days(&days, 1_797_508_800, 3);
+        assert_eq!(
+            filled
+                .iter()
+                .map(|(day, requests, _)| (day.as_str(), *requests))
+                .collect::<Vec<_>>(),
+            [("2026-12-15", 0), ("2026-12-16", 5), ("2026-12-17", 0)]
+        );
+    }
 
     #[test]
     fn escapes_html() {

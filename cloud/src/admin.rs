@@ -362,7 +362,7 @@ button{padding:7px 14px;border-radius:8px;border:0;background:var(--accent);colo
 button.danger{background:var(--bad)}
 .token{background:var(--card);border:2px solid var(--accent);border-radius:12px;padding:4px 16px 14px}
 .token code{display:block;font-size:15px;word-break:break-all;padding:10px;border-radius:8px;background:var(--bg)}
-.empty{color:var(--muted)}footer{margin-top:36px;font-size:13px}td.wrap{white-space:normal}form.inline button{padding:4px 10px;font-size:13px}
+.empty{color:var(--muted)}footer{margin-top:36px;font-size:13px}td.wrap{white-space:normal}form.inline button{padding:4px 10px;font-size:13px}.cards+table{margin-top:10px}
 @media (max-width:700px){table{display:block;overflow-x:auto}}
 ";
 

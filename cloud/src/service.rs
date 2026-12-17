@@ -507,7 +507,7 @@ async fn admin_route(
             }
             let mut url = req.url()?;
             url.set_path("/admin");
-            Ok(Response::redirect_with_status(url, 303)?)
+            Ok(see_other(&url)?)
         }
         (Method::Post, path)
             if path.starts_with("/admin/devices/") && path.ends_with("/revoke") =>
@@ -521,7 +521,7 @@ async fn admin_route(
             store::revoke_device(&db, id, now).await?;
             let mut url = req.url()?;
             url.set_path("/admin");
-            Ok(Response::redirect_with_status(url, 303)?)
+            Ok(see_other(&url)?)
         }
         _ => Err(ApiError::new(404, "Not found")),
     }
@@ -556,6 +556,14 @@ async fn dashboard(
         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     )?;
     Ok(response)
+}
+
+/// A redirect back to a page after a form. Built by hand: the runtime's own
+/// redirect responses can't take the headers every response gets.
+fn see_other(url: &worker::Url) -> worker::Result<Response> {
+    let headers = worker::Headers::new();
+    headers.set("Location", url.as_str())?;
+    Ok(Response::empty()?.with_status(303).with_headers(headers))
 }
 
 /// Browsers send the dashboard password to any site's form, so changes must

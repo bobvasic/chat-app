@@ -225,15 +225,30 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # GitHub sometimes answers a release request with a server error and
+      # leaves a half-made draft behind; that draft is removed and the
+      # release made again.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Chat App ${GITHUB_REF_NAME#v}" \
-            --notes-file packaging/release-notes.md \
-            dist/ChatApp-Windows-Setup.exe \
-            dist/ChatApp-Mac-Apple-Silicon.dmg \
-            dist/ChatApp-Linux-amd64.deb \
-            dist/ChatApp-Linux.flatpak
+          for attempt in 1 2 3; do
+            if gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Chat App ${GITHUB_REF_NAME#v}" \
+              --notes-file packaging/release-notes.md \
+              dist/ChatApp-Windows-Setup.exe \
+              dist/ChatApp-Mac-Apple-Silicon.dmg \
+              dist/ChatApp-Linux-amd64.deb \
+              dist/ChatApp-Linux.flatpak; then
+              exit 0
+            fi
+            echo "Publishing failed (attempt $attempt); trying again in a minute."
+            sleep 60
+            gh api "repos/$GITHUB_REPOSITORY/releases" \
+              --jq ".[] | select(.draft and .tag_name == \"$GITHUB_REF_NAME\") | .id" \
+              | while read -r draft; do
+                  gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$draft" || true
+                done
+          done
+          exit 1

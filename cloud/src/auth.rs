@@ -36,12 +36,31 @@ pub fn bearer(header: Option<&str>) -> Option<&str> {
     (token.starts_with(TOKEN_PREFIX) && token.len() <= 128).then_some(token)
 }
 
-/// The password in an `Authorization: Basic …` header.
-pub fn basic_password(header: Option<&str>) -> Option<String> {
+/// The user name and password in an `Authorization: Basic …` header.
+pub fn basic_credentials(header: Option<&str>) -> Option<(String, String)> {
     let encoded = header?.strip_prefix("Basic ")?.trim();
     let decoded = String::from_utf8(base64_decode(encoded)?).ok()?;
-    let (_user, password) = decoded.split_once(':')?;
-    Some(password.to_string())
+    let (user, password) = decoded.split_once(':')?;
+    Some((user.to_string(), password.to_string()))
+}
+
+/// The password in an `Authorization: Basic …` header.
+pub fn basic_password(header: Option<&str>) -> Option<String> {
+    basic_credentials(header).map(|(_user, password)| password)
+}
+
+/// Whether a user name and password are the ones in `expected`, written
+/// `user:password`. Both parts are compared, as digests, in constant time.
+pub fn login_matches(user: &str, password: &str, expected: &str) -> bool {
+    let Some((expected_user, expected_password)) = expected.split_once(':') else {
+        return false;
+    };
+    let user_ok = !expected_user.is_empty()
+        && constant_time_eq(
+            &Sha256::digest(user.as_bytes()),
+            &Sha256::digest(expected_user.as_bytes()),
+        );
+    password_matches(password, expected_password) && user_ok
 }
 
 /// Compares secrets without revealing, through timing, where they differ.
@@ -145,6 +164,22 @@ mod tests {
         );
         assert_eq!(basic_password(Some("Basic !!!")), None);
         assert_eq!(basic_password(Some("Bearer x")), None);
+        // "bob:pass:word!" — passwords may contain colons.
+        assert_eq!(
+            basic_credentials(Some("Basic Ym9iOnBhc3M6d29yZCE=")),
+            Some(("bob".to_string(), "pass:word!".to_string()))
+        );
+    }
+
+    #[test]
+    fn checks_user_and_password_together() {
+        assert!(login_matches("bob", "pass:word!", "bob:pass:word!"));
+        assert!(!login_matches("Bob", "pass:word!", "bob:pass:word!"));
+        assert!(!login_matches("alice", "pass:word!", "bob:pass:word!"));
+        assert!(!login_matches("bob", "pass", "bob:pass:word!"));
+        assert!(!login_matches("bob", "", "bob:"));
+        assert!(!login_matches("", "secret", ":secret"));
+        assert!(!login_matches("bob", "secret", "no colon"));
     }
 
     #[test]

@@ -381,23 +381,7 @@ pub fn page(dashboard: &Dashboard) -> String {
             escape(token)
         ));
     }
-    if let Some(key) = &dashboard.new_key {
-        body.push_str(&format!(
-            "<section class=token><h2>Access key for {account} on {network}</h2>\
-             <p>Copy it now: it is shown only this once. Send it to {account} privately; \
-             anyone who has it can log in as them.</p><code>{key}</code>\
-             <p class=small>To connect: server <b>{address}</b>, account name <b>{account}</b>, \
-             and this key as the password. In Chat App: <b>Add a Network</b>, then \
-             <b>Account name</b> and <b>Account password</b>.</p></section>",
-            account = escape(key.account),
-            network = escape(key.network),
-            key = escape(key.key),
-            address = escape(key.address),
-        ));
-    }
-    if let Some(notice) = dashboard.notice {
-        body.push_str(&format!("<p class=notice>{}</p>", escape(notice)));
-    }
+    body.push_str(&news(dashboard.new_key.as_ref(), dashboard.notice));
 
     body.push_str(&network_section(network));
     for private in &dashboard.private {
@@ -533,11 +517,58 @@ pub fn page(dashboard: &Dashboard) -> String {
          allowance. Neuron counts are exact, as reported for each request.</footer>",
     );
 
+    document("Chat App Cloud", &body)
+}
+
+/// A private network's own admin page, on its domain: that network's
+/// members and channels, and nothing else.
+pub fn network_page(
+    network: &PrivateNetwork,
+    new_key: Option<&NewKey>,
+    notice: Option<&str>,
+    now: i64,
+) -> String {
+    let mut body = format!(
+        "<header><h1>{} admin</h1><p>{} · {}</p></header>",
+        escape(network.name),
+        escape(network.address),
+        escape(&format_utc(now))
+    );
+    body.push_str(&news(new_key, notice));
+    body.push_str(&private_network_section(network));
+    document(&format!("{} admin", network.name), &body)
+}
+
+/// A key just made, shown once, and why the last change didn't happen.
+fn news(new_key: Option<&NewKey>, notice: Option<&str>) -> String {
+    let mut out = String::new();
+    if let Some(key) = new_key {
+        out.push_str(&format!(
+            "<section class=token><h2>Access key for {account} on {network}</h2>\
+             <p>Copy it now: it is shown only this once. Send it to {account} privately; \
+             anyone who has it can log in as them.</p><code>{key}</code>\
+             <p class=small>To connect: server <b>{address}</b>, account name <b>{account}</b>, \
+             and this key as the password. In Chat App: <b>Add a Network</b>, then \
+             <b>Account name</b> and <b>Account password</b>.</p></section>",
+            account = escape(key.account),
+            network = escape(key.network),
+            key = escape(key.key),
+            address = escape(key.address),
+        ));
+    }
+    if let Some(notice) = notice {
+        out.push_str(&format!("<p class=notice>{}</p>", escape(notice)));
+    }
+    out
+}
+
+fn document(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width, initial-scale=1\">\
-         <meta name=robots content=noindex><title>Chat App Cloud</title><style>{STYLE}</style></head>\
-         <body><main>{body}</main></body></html>"
+         <meta name=robots content=noindex><title>{}</title><style>{STYLE}</style></head>\
+         <body><main>{body}</main></body></html>",
+        escape(title)
     )
 }
 
@@ -786,5 +817,40 @@ mod tests {
         });
         assert!(html.contains("No members yet"));
         assert!(!html.contains("Access key for"));
+    }
+
+    #[test]
+    fn a_network_page_shows_only_that_network() {
+        let report = Report {
+            members_only: true,
+            members: vec![MemberSummary {
+                name: "bob".into(),
+                oper: true,
+                ..MemberSummary::default()
+            }],
+            ..Report::default()
+        };
+        let network = PrivateNetwork {
+            id: "raptorlabs",
+            name: "RaptorLabs",
+            address: "wss://irc.raptorlabs.chat",
+            report: Some(&report),
+        };
+        let key = NewKey {
+            network: "RaptorLabs",
+            address: "wss://irc.raptorlabs.chat",
+            account: "alice",
+            key: "cak_secret",
+        };
+        let html = network_page(&network, Some(&key), Some("Nope."), 0);
+        assert!(html.contains("<title>RaptorLabs admin</title>"));
+        assert!(html.contains("<h1>RaptorLabs admin</h1>"));
+        assert!(html.contains("<h2>RaptorLabs network</h2>"));
+        assert!(html.contains("<code>cak_secret</code>"));
+        assert!(html.contains("<p class=notice>Nope.</p>"));
+        assert!(html.contains("/admin/networks/raptorlabs/members/bob/key"));
+        assert!(!html.contains("Chat network"), "no public network");
+        assert!(!html.contains("Devices"), "no devices or AI numbers");
+        assert!(!html.contains("AI features"));
     }
 }

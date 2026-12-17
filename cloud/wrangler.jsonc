@@ -31,11 +31,13 @@
     { "binding": "PREVIEWS", "id": "774d1f1e7e68408fb1435b9d137cd3b4" }
   ],
   // Per device: AI features and link previews each have their own budget.
-  // Per address: new connections to the chat network.
+  // Per address: new connections to the chat networks, and sign-in tries on
+  // the admin pages.
   "ratelimits": [
     { "name": "AI_LIMIT", "namespace_id": "4101", "simple": { "limit": 30, "period": 60 } },
     { "name": "PREVIEW_LIMIT", "namespace_id": "4102", "simple": { "limit": 60, "period": 60 } },
-    { "name": "IRC_CONNECT_LIMIT", "namespace_id": "4103", "simple": { "limit": 20, "period": 60 } }
+    { "name": "IRC_CONNECT_LIMIT", "namespace_id": "4103", "simple": { "limit": 20, "period": 60 } },
+    { "name": "ADMIN_LOGIN_LIMIT", "namespace_id": "4104", "simple": { "limit": 30, "period": 60 } }
   ],
   // The chat networks: one object per network holds every connection, with
   // its own SQLite database for channels, history and member accounts.

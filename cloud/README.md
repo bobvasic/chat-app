@@ -63,9 +63,8 @@ Its domains are added to the deployment's routes.
   browsers that offers Chat App and says how to connect. The page leads with a download
   button for the visitor's computer (Windows, Mac or Linux, read from the browser),
   first-run steps, and the other downloads. `/download/<name>` (`windows`, `mac`,
-  `mac-intel`, `linux-deb`, `linux`) passes the latest release's file through under the
-  domain's own address; a Mac browser that reports an Intel processor gets the Intel
-  build. Nothing else is served there.
+  `linux-deb`, `linux`) passes the latest release's file through under the domain's own
+  address. Nothing else is served there.
 
 ## API
 

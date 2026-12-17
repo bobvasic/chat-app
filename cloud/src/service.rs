@@ -129,13 +129,10 @@ async fn private_host(req: Request, env: &Env, spec: &NetworkSpec) -> worker::Re
             )?;
             headers.set("Cache-Control", "public, max-age=300")?;
             headers.set("Vary", "User-Agent, Sec-CH-UA-Platform")?;
-            // Browsers that can, say on the download which processor a Mac has.
-            headers.set("Accept-CH", "Sec-CH-UA-Arch")?;
             page
         }
         (method @ (Method::Get | Method::Head), path) if path.starts_with("/download/") => {
-            let arch = req.headers().get("Sec-CH-UA-Arch")?;
-            match downloads::find(&path["/download/".len()..], arch.as_deref()) {
+            match downloads::find(&path["/download/".len()..]) {
                 Some(download) => release_file(download, method).await?,
                 None => Response::error("Not found", 404)?,
             }

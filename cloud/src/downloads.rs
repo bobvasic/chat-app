@@ -35,11 +35,6 @@ pub const MAC: Download = Download {
     file: "ChatApp-Mac-Apple-Silicon.dmg",
     label: "Mac with an Apple chip",
 };
-pub const MAC_INTEL: Download = Download {
-    name: "mac-intel",
-    file: "ChatApp-Mac-Intel.dmg",
-    label: "Mac with an Intel processor",
-};
 pub const DEBIAN: Download = Download {
     name: "linux-deb",
     file: "ChatApp-Linux-amd64.deb",
@@ -50,7 +45,7 @@ pub const LINUX: Download = Download {
     file: "ChatApp-Linux.flatpak",
     label: "Other Linux",
 };
-pub const ALL: [Download; 5] = [WINDOWS, MAC, MAC_INTEL, DEBIAN, LINUX];
+pub const ALL: [Download; 4] = [WINDOWS, MAC, DEBIAN, LINUX];
 
 /// The visitor's platform, from the `Sec-CH-UA-Platform` hint when the
 /// browser sends one, otherwise from its user agent.
@@ -76,16 +71,9 @@ pub fn platform(user_agent: &str, hint: Option<&str>) -> Platform {
     }
 }
 
-/// The download behind `/download/<name>`. A Mac browser that says it runs
-/// on an Intel processor (`Sec-CH-UA-Arch: "x86"`) gets the Intel build.
-pub fn find(name: &str, arch_hint: Option<&str>) -> Option<Download> {
-    let download = ALL.into_iter().find(|download| download.name == name)?;
-    let intel = arch_hint.is_some_and(|arch| arch.trim().trim_matches('"') == "x86");
-    Some(if download == MAC && intel {
-        MAC_INTEL
-    } else {
-        download
-    })
+/// The download behind `/download/<name>`.
+pub fn find(name: &str) -> Option<Download> {
+    ALL.into_iter().find(|download| download.name == name)
 }
 
 /// The "Get Chat App" part of the page: a button for the visitor's
@@ -100,10 +88,10 @@ pub fn section(platform: Platform) -> String {
         ),
         Platform::Mac => (
             button(MAC, "Download for Mac", true),
-            "For macOS 15 or later. Open the download and drag Chat App onto \
-             Applications. The first time you open it, macOS may say it can't check \
-             the app: open <b>System Settings → Privacy &amp; Security</b> and choose \
-             <b>Open Anyway</b>.",
+            "For Macs with an Apple chip (M1 or later) and macOS 15 or later. Open the \
+             download and drag Chat App onto Applications. The first time you open it, \
+             macOS may say it can't check the app: open <b>System Settings → Privacy \
+             &amp; Security</b> and choose <b>Open Anyway</b>.",
             &[MAC],
         ),
         Platform::Linux => (
@@ -136,10 +124,15 @@ pub fn section(platform: Platform) -> String {
             )
         })
         .collect();
+    // With every download shown as a button, nothing is left to add.
+    let also = if others.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=also>Also for {}.</p>", others.join(" · "))
+    };
     format!(
         "<section class=get><h2>Get Chat App</h2><div class=buttons>{buttons}</div>\
-<p>{note}</p><p class=also>Also for {}.</p></section>",
-        others.join(" · ")
+<p>{note}</p>{also}</section>"
     )
 }
 
@@ -185,14 +178,13 @@ mod tests {
 
     #[test]
     fn finds_the_file_behind_each_address() {
-        assert_eq!(find("windows", None), Some(WINDOWS));
-        assert_eq!(find("linux", None).unwrap().file, "ChatApp-Linux.flatpak");
-        assert_eq!(find("mac", None), Some(MAC));
-        assert_eq!(find("mac", Some("\"arm\"")), Some(MAC));
-        assert_eq!(find("mac", Some("\"x86\"")), Some(MAC_INTEL));
-        assert_eq!(find("mac-intel", None), Some(MAC_INTEL));
-        assert_eq!(find("../secrets", None), None);
-        assert_eq!(find("", None), None);
+        assert_eq!(find("windows"), Some(WINDOWS));
+        assert_eq!(find("mac").unwrap().file, "ChatApp-Mac-Apple-Silicon.dmg");
+        assert_eq!(find("linux-deb"), Some(DEBIAN));
+        assert_eq!(find("linux").unwrap().file, "ChatApp-Linux.flatpak");
+        assert_eq!(find("mac-intel"), None);
+        assert_eq!(find("../secrets"), None);
+        assert_eq!(find(""), None);
     }
 
     #[test]
@@ -205,8 +197,8 @@ mod tests {
 
         let mac = section(Platform::Mac);
         assert!(mac.contains("Download for Mac"));
+        assert!(mac.contains("Apple chip (M1 or later)"));
         assert!(mac.contains("Open Anyway"));
-        assert!(mac.contains("/download/mac-intel download>Mac with an Intel processor"));
 
         let linux = section(Platform::Linux);
         assert!(linux.contains("Download for Ubuntu and Debian"));
@@ -215,7 +207,7 @@ mod tests {
         let other = section(Platform::Other);
         assert!(other.contains("for Windows, Mac and Linux computers"));
         assert_eq!(other.matches("class=\"button quiet\"").count(), 4);
-        assert!(other.contains("Also for <a href=/download/mac-intel"));
+        assert!(!other.contains("Also for"));
         for page in [windows, mac, linux, other] {
             assert!(!page.contains("<script"));
             assert!(!page.contains("github"));

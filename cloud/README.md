@@ -8,7 +8,7 @@ The cloud service behind the Chat App network and Chat App's smart features:
 - **An assistant** that answers questions, using the conversation for context when asked.
 - **Link previews** with title, description and site name. The service fetches the pages, so the sites behind the links never see your address.
 - **Device tokens:** each computer gets its own token, which can be revoked.
-- **Owner dashboard** at `/admin`: requests, exact AI cost, speed, errors and devices for the last day, week and month.
+- **Owner dashboard** at `/admin`: who is on the network and its busiest channels, with a button to clear a channel's history; then requests, exact AI cost, speed, errors and devices for the last day, week and month.
 
 Every request is limited per device and recorded with its exact AI usage.
 

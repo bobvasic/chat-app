@@ -488,6 +488,27 @@ async fn admin_route(
             store::create_device(&db, &name, &auth::sha256_hex(&token), now).await?;
             dashboard(env, &db, &req, now, Some((&name, &token))).await
         }
+        (Method::Post, "/admin/network/clear-history") => {
+            same_origin(&req)?;
+            let form = req.form_data().await?;
+            let channel = match form.get("channel") {
+                Some(FormEntry::Field(channel)) => channel.trim().to_string(),
+                _ => String::new(),
+            };
+            let mut init = worker::RequestInit::new();
+            init.with_method(Method::Post)
+                .with_body(Some(JsValue::from_str(
+                    &json!({"channel": channel}).to_string(),
+                )));
+            let request = Request::new_with_init("https://network/clear-history", &init)?;
+            let response = network_stub(env)?.fetch_with_request(request).await?;
+            if response.status_code() != 200 {
+                return Err(ApiError::new(400, "That is not a channel name."));
+            }
+            let mut url = req.url()?;
+            url.set_path("/admin");
+            Ok(Response::redirect_with_status(url, 303)?)
+        }
         (Method::Post, path)
             if path.starts_with("/admin/devices/") && path.ends_with("/revoke") =>
         {

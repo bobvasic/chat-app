@@ -9,7 +9,7 @@ use chrono::{DateTime, Local, TimeZone};
 
 use crate::NetworkId;
 use crate::irc::{CaseMapping, ISupport, Message, Source, ctcp, format};
-use crate::net::NetEvent;
+use crate::net::{NetEvent, Refusal};
 
 /// How many recent speakers each channel remembers for nickname completion.
 const RECENT_SPEAKERS: usize = 30;
@@ -41,6 +41,9 @@ pub enum Status {
     Connected,
     /// Waiting to reconnect; the value is the delay in seconds.
     Waiting(u64),
+    /// The server turned the login away. Nothing more happens until the user
+    /// changes the network's settings or connects again.
+    Refused(Refusal),
 }
 
 impl Status {
@@ -57,7 +60,24 @@ impl Status {
                     human_duration(Duration::from_secs(seconds))
                 )
             }
+            Self::Refused(Refusal::AccountRequired) => "Login needed".into(),
+            Self::Refused(Refusal::LoginFailed) => "Login failed".into(),
+            Self::Refused(Refusal::PasswordIncorrect) => "Wrong server password".into(),
         }
+    }
+
+    /// Offline, with no attempt to connect under way or planned.
+    pub fn is_stopped(self) -> bool {
+        matches!(self, Self::Disconnected | Self::Refused(_))
+    }
+}
+
+/// What to tell the user when a server turned the login away.
+pub fn refusal_message(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::AccountRequired => "Log in to your account to use this network",
+        Refusal::LoginFailed => "Your account name or password was not accepted",
+        Refusal::PasswordIncorrect => "The server password was not accepted",
     }
 }
 
@@ -373,7 +393,7 @@ impl State {
         network.name = name.to_string();
         network.buffers[0].name = name.to_string();
         let mut out = vec![Change::Layout(id)];
-        if network.status == Status::Disconnected && network.nick != nick {
+        if network.status.is_stopped() && network.nick != nick {
             network.nick = nick.to_string();
             out.push(Change::Nick(id));
         }
@@ -449,6 +469,10 @@ impl State {
                 reason,
                 reconnect_in,
             } => network.disconnected(reason, *reconnect_in, view, &mut out),
+            NetEvent::Refused(refusal) => {
+                let text = format!("Not connected. {}.", refusal_message(*refusal));
+                network.went_offline(Status::Refused(*refusal), &text, view, &mut out);
+            }
         }
         out
     }
@@ -674,8 +698,10 @@ impl Network {
             .unwrap_or_else(Local::now);
         let nick = msg.source_nick().unwrap_or("");
         match msg.command.as_str() {
+            // ERROR comes just before the server closes the connection, and
+            // the line that reports the disconnection gives its reason.
             "PING" | "PONG" | "CAP" | "AUTHENTICATE" | "CHGHOST" | "ACCOUNT" | "SETNAME"
-            | "TAGMSG" | "908" => {}
+            | "TAGMSG" | "908" | "ERROR" => {}
             "BATCH" => match msg.param(0) {
                 Some(open) if open.starts_with('+') && msg.param(1) == Some("chathistory") => {
                     self.history_batches.insert(open[1..].to_string());
@@ -733,10 +759,6 @@ impl Network {
                 line.highlight = true;
                 let index = self.reply_index(view);
                 self.push_line(index, line, view, out);
-            }
-            "ERROR" => {
-                let reason = msg.param(0).unwrap_or("Closing connection");
-                self.push_line(0, Line::new(time, LineKind::Error, None, reason), view, out);
             }
             "WALLOPS" => {
                 let text = format!("Wallops from {nick}: {}", msg.param(0).unwrap_or_default());
@@ -1510,19 +1532,24 @@ impl Network {
         view: View,
         out: &mut Vec<Change>,
     ) {
-        let was_online = self.status == Status::Connected;
         let status = match reconnect_in {
             Some(delay) => Status::Waiting(delay.as_secs()),
             None => Status::Disconnected,
         };
-        self.set_status(status, out);
-        self.pending_names.clear();
         let text = match reconnect_in {
             Some(delay) if !delay.is_zero() => {
                 format!("{reason}. Reconnecting in {}…", human_duration(delay))
             }
             _ => reason.to_string(),
         };
+        self.went_offline(status, &text, view, out);
+    }
+
+    /// Takes the network offline: channels are left, and `text` says why.
+    fn went_offline(&mut self, status: Status, text: &str, view: View, out: &mut Vec<Change>) {
+        let was_online = self.status == Status::Connected;
+        self.set_status(status, out);
+        self.pending_names.clear();
         for index in 0..self.buffers.len() {
             let buffer = &mut self.buffers[index];
             if buffer.kind == BufferKind::Channel {
@@ -1537,7 +1564,7 @@ impl Network {
             }
             // Repeated failed attempts only go to the server buffer.
             if index == 0 || was_online {
-                let line = Line::new(Local::now(), LineKind::Error, None, text.clone());
+                let line = Line::new(Local::now(), LineKind::Error, None, text);
                 self.push_line(index, line, view, out);
             }
         }
@@ -2054,6 +2081,56 @@ mod tests {
 
         let changes = state.handle_event(NET, &event);
         assert_eq!(lines(&changes).len(), 1);
+    }
+
+    #[test]
+    fn the_closing_reason_is_shown_once() {
+        let mut state = state();
+        joined(&mut state, "#rust");
+        let changes = feed(&mut state, "ERROR :Closing Link: host (Quit)");
+        assert!(lines(&changes).is_empty());
+        let event = NetEvent::Disconnected {
+            reason: "Server closed the connection: Closing Link: host (Quit)".into(),
+            reconnect_in: Some(Duration::from_secs(2)),
+        };
+        let changes = state.handle_event(NET, &event);
+        let server = state.network(NET).unwrap().server_buffer().id;
+        let shown: Vec<_> = lines(&changes)
+            .into_iter()
+            .filter(|(id, _)| *id == server)
+            .collect();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            shown[0].1.text,
+            "Server closed the connection: Closing Link: host (Quit). Reconnecting in 2 s…"
+        );
+    }
+
+    #[test]
+    fn a_refused_login_stops_and_says_what_to_do() {
+        let mut state = state();
+        feed(
+            &mut state,
+            "FAIL * ACCOUNT_REQUIRED :This network is for members.",
+        );
+        let changes = state.handle_event(NET, &NetEvent::Refused(Refusal::AccountRequired));
+        let network = state.network(NET).unwrap();
+        assert_eq!(network.status, Status::Refused(Refusal::AccountRequired));
+        assert!(network.status.is_stopped());
+        assert_eq!(network.status.describe(), "Login needed");
+        assert!(changes.contains(&Change::Status(NET)));
+        let shown = lines(&changes);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].0, network.server_buffer().id);
+        assert_eq!(
+            shown[0].1.text,
+            "Not connected. Log in to your account to use this network."
+        );
+
+        // While stopped, a new nickname from the settings applies at once.
+        let changes = state.update_network(NET, "Example", "alice2");
+        assert!(changes.contains(&Change::Nick(NET)));
+        assert_eq!(state.network(NET).unwrap().nick, "alice2");
     }
 
     #[test]

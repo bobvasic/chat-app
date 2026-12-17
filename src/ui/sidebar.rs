@@ -203,7 +203,7 @@ impl Sidebar {
         if let Some(status) = &row.status {
             let class = match network.status {
                 Status::Connected => "online",
-                Status::Disconnected => "offline",
+                status if status.is_stopped() => "offline",
                 _ => "connecting",
             };
             for known in ["online", "connecting", "offline"] {

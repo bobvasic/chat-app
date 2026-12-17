@@ -12,8 +12,8 @@ use chat_app::cloud::{CloudClient, CloudLine};
 use chat_app::config::{Config, NetworkConfig, Preferences, network_address};
 use chat_app::input::{self, Action, Context, SayKind};
 use chat_app::irc::{Message, ctcp, format};
-use chat_app::model::{BufferId, BufferKind, Change, LineKind, State, Status};
-use chat_app::net::{self, ChannelJoin, ConnectionConfig, NetEvent, ReconnectPolicy};
+use chat_app::model::{self, BufferId, BufferKind, Change, LineKind, State, Status};
+use chat_app::net::{self, ChannelJoin, ConnectionConfig, NetEvent, ReconnectPolicy, Refusal};
 use chat_app::{APP_ID, APP_NAME, NetworkId};
 use gtk::glib::translate::IntoGlib;
 use gtk::{gdk, gio, glib, pango};
@@ -138,6 +138,8 @@ struct Widgets {
     content_page: adw::NavigationPage,
     stack: gtk::Stack,
     title: adw::WindowTitle,
+    /// Offers to fix the login when a server turned it away.
+    banner: adw::Banner,
     users_split: adw::OverlaySplitView,
     users_button: gtk::ToggleButton,
     menu_button: gtk::MenuButton,
@@ -364,13 +366,7 @@ impl App {
     }
 
     fn on_net_event(&mut self, id: NetworkId, event: NetEvent) {
-        if matches!(
-            event,
-            NetEvent::Disconnected {
-                reconnect_in: None,
-                ..
-            }
-        ) {
+        if event.is_final() {
             // Forget the handle only if it belongs to the task that ended, not
             // to a newer connection started meanwhile.
             if let Some(entry) = self.networks.iter_mut().find(|entry| entry.id == id)
@@ -421,11 +417,62 @@ impl App {
         });
     }
 
+    /// Asks again for the login the server turned away on the current network.
+    fn show_log_in(&mut self) {
+        let Some(id) = self.current_network() else {
+            return;
+        };
+        let (Some(entry), Some(network)) = (self.entry(id), self.state.network(id)) else {
+            return;
+        };
+        let config = &entry.config;
+        let current = if network.status == Status::Refused(Refusal::PasswordIncorrect) {
+            dialogs::Login::ServerPassword(config.server_password.clone())
+        } else {
+            // Account names are often the nickname.
+            let name = match config.sasl_account.trim() {
+                "" => config.nickname.trim(),
+                name => name,
+            };
+            dialogs::Login::Account {
+                name: name.to_string(),
+                password: config.sasl_password.clone(),
+            }
+        };
+        let label = self.state.network_label(network);
+        let weak = self.weak.clone();
+        dialogs::log_in(&self.w.window, &label, current, move |login| {
+            with_app(&weak, (), |app| app.log_in(id, login));
+        });
+    }
+
+    /// Saves a new login for a network, which then connects with it.
+    fn log_in(&mut self, id: NetworkId, login: dialogs::Login) {
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        let mut config = entry.config.clone();
+        match login {
+            dialogs::Login::Account { name, password } => {
+                config.sasl_account = name;
+                config.sasl_password = password;
+            }
+            dialogs::Login::ServerPassword(password) => config.server_password = password,
+        }
+        self.update_network(id, config);
+    }
+
     fn update_network(&mut self, id: NetworkId, config: NetworkConfig) {
         let Some(entry) = self.networks.iter_mut().find(|entry| entry.id == id) else {
             return;
         };
         let needs_reconnect = entry.running() && connection_changed(&entry.config, &config);
+        // A network the server turned away tries again with the new settings.
+        let refused = !entry.running()
+            && self
+                .state
+                .network(id)
+                .is_some_and(|network| matches!(network.status, Status::Refused(_)));
         let name = config.display_name().to_string();
         let nick = config.nickname.trim().to_string();
         entry.config = config;
@@ -434,6 +481,9 @@ impl App {
         self.save_now();
         self.update_header();
         self.update_entry();
+        if refused {
+            self.connect(id);
+        }
         if needs_reconnect {
             let toast = adw::Toast::builder()
                 .title("The new settings apply when you reconnect")
@@ -604,6 +654,7 @@ impl App {
     }
 
     fn update_header(&self) {
+        self.update_banner();
         let Some((network, buffer)) = self.current.and_then(|id| self.state.buffer(id)) else {
             self.w.title.set_title(APP_NAME);
             self.w.title.set_subtitle("");
@@ -634,6 +685,21 @@ impl App {
         if self.w.users_split.shows_sidebar() != show_users {
             self.w.users_split.set_show_sidebar(show_users);
         }
+    }
+
+    /// Shows the banner while the server turns away the current network's login.
+    fn update_banner(&self) {
+        let refusal = self
+            .current
+            .and_then(|id| self.state.buffer(id))
+            .and_then(|(network, _)| match network.status {
+                Status::Refused(refusal) => Some(refusal),
+                _ => None,
+            });
+        if let Some(refusal) = refusal {
+            self.w.banner.set_title(model::refusal_message(refusal));
+        }
+        self.w.banner.set_revealed(refusal.is_some());
     }
 
     fn update_entry(&self) {
@@ -1677,6 +1743,12 @@ fn build_widgets(
         .bottom_bar_style(adw::ToolbarStyle::Raised)
         .build();
     chat_view.add_top_bar(&content_header);
+    let banner = adw::Banner::builder()
+        .button_label("Log In…")
+        .use_markup(false)
+        .build();
+    banner.set_action_name(Some("win.log-in"));
+    chat_view.add_top_bar(&banner);
     chat_view.set_content(Some(&users_split));
     chat_view.add_bottom_bar(&input_bar);
 
@@ -1766,6 +1838,7 @@ fn build_widgets(
         content_page,
         stack,
         title,
+        banner,
         users_split,
         users_button,
         menu_button,
@@ -1935,6 +2008,7 @@ fn install_actions(shared: &Shared) {
     add("add-network", App::show_add_network);
     add("join-network", App::join_chat_app_network);
     add("edit-network", App::show_edit_network);
+    add("log-in", App::show_log_in);
     add("remove-network", App::confirm_remove_network);
     add("connect-network", |app| {
         if let Some(id) = app.current_network() {

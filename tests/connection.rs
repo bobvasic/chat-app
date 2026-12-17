@@ -6,8 +6,8 @@ use std::time::Duration;
 use chat_app::NetworkId;
 use chat_app::irc::Message;
 use chat_app::net::{
-    ChannelJoin, ConnectionConfig, NetEvent, ReconnectPolicy, Registration, Sasl, ServerAddress,
-    spawn,
+    ChannelJoin, ConnectionConfig, NetEvent, ReconnectPolicy, Refusal, Registration, Sasl,
+    ServerAddress, spawn,
 };
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadHalf, WriteHalf,
@@ -98,13 +98,42 @@ async fn wait_for(events: &mut Events, wanted: impl Fn(&NetEvent) -> bool) -> Ne
 }
 
 fn is_final(event: &NetEvent) -> bool {
-    matches!(
-        event,
-        NetEvent::Disconnected {
-            reconnect_in: None,
-            ..
-        }
-    )
+    event.is_final()
+}
+
+/// Opens a connection without capabilities, up to the point where the
+/// server decides whether to let the client in.
+async fn registering(listener: &TcpListener, password: bool) -> FakeServer<tokio::net::TcpStream> {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut server = FakeServer::new(stream);
+    server.expect("CAP LS 302").await;
+    if password {
+        server.expect("PASS wrong").await;
+    }
+    server.expect("NICK tester").await;
+    server.expect("USER tester 0 * :Test User").await;
+    server
+        .send(":irc.test 421 tester CAP :Unknown command")
+        .await;
+    server
+}
+
+/// The connection task ends after a refusal, without trying again.
+async fn stops_after(
+    refusal: Refusal,
+    listener: &TcpListener,
+    events: &mut Events,
+    task: tokio::task::JoinHandle<()>,
+) {
+    let event = wait_for(events, |event| {
+        matches!(event, NetEvent::Refused(_) | NetEvent::Disconnected { .. })
+    })
+    .await;
+    assert_eq!(event, NetEvent::Refused(refusal));
+    timeout(WAIT, task).await.unwrap().unwrap();
+    // The back-off is 50 ms in these tests: nothing comes back.
+    let again = timeout(Duration::from_millis(400), listener.accept()).await;
+    assert!(again.is_err(), "the client connected again");
 }
 
 #[tokio::test]
@@ -533,4 +562,135 @@ async fn keeps_quiet_websocket_connections_alive() {
         .unwrap();
     assert!(matches!(frame, Frame::Ping(_)), "{frame:?}");
     handle.quit(None);
+}
+
+#[tokio::test]
+async fn stops_when_the_network_wants_an_account() {
+    let (listener, port) = listen().await;
+    let (events_tx, mut events) = unbounded_channel();
+    let (_handle, task) = spawn(
+        &tokio::runtime::Handle::current(),
+        10,
+        config("127.0.0.1", port, false, false),
+        events_tx,
+    );
+    let mut server = registering(&listener, false).await;
+    server
+        .send("FAIL * ACCOUNT_REQUIRED :This network is for members.")
+        .await;
+    server
+        .send("ERROR :Closing Link: host (Members only)")
+        .await;
+    drop(server);
+    stops_after(Refusal::AccountRequired, &listener, &mut events, task).await;
+}
+
+#[tokio::test]
+async fn stops_when_the_account_login_fails() {
+    let (listener, port) = listen().await;
+    let (events_tx, mut events) = unbounded_channel();
+    let mut settings = config("127.0.0.1", port, false, false);
+    settings.registration.sasl = Some(Sasl {
+        account: "tester".into(),
+        password: "wrong".into(),
+    });
+    let (_handle, task) = spawn(&tokio::runtime::Handle::current(), 11, settings, events_tx);
+
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut server = FakeServer::new(stream);
+    server.expect("CAP LS 302").await;
+    server.expect("NICK tester").await;
+    server.expect("USER tester 0 * :Test User").await;
+    server.send(":irc.test CAP * LS :sasl").await;
+    server.expect("CAP REQ sasl").await;
+    server.send(":irc.test CAP tester ACK :sasl").await;
+    server.expect("AUTHENTICATE PLAIN").await;
+    server.send("AUTHENTICATE +").await;
+    server
+        .expect("AUTHENTICATE dGVzdGVyAHRlc3RlcgB3cm9uZw==")
+        .await;
+    server
+        .send(":irc.test 904 tester :SASL authentication failed")
+        .await;
+    server.expect("CAP END").await;
+    server
+        .send("FAIL * ACCOUNT_REQUIRED :This network is for members.")
+        .await;
+    server
+        .send("ERROR :Closing Link: host (Members only)")
+        .await;
+    drop(server);
+    stops_after(Refusal::LoginFailed, &listener, &mut events, task).await;
+}
+
+#[tokio::test]
+async fn stops_when_the_server_password_is_wrong() {
+    let (listener, port) = listen().await;
+    let (events_tx, mut events) = unbounded_channel();
+    let mut settings = config("127.0.0.1", port, false, false);
+    settings.registration.password = Some("wrong".into());
+    let (_handle, task) = spawn(&tokio::runtime::Handle::current(), 12, settings, events_tx);
+    let mut server = registering(&listener, true).await;
+    server
+        .send(":irc.test 464 tester :Password incorrect")
+        .await;
+    server
+        .send("ERROR :Closing Link: host (Bad password)")
+        .await;
+    drop(server);
+    stops_after(Refusal::PasswordIncorrect, &listener, &mut events, task).await;
+}
+
+#[tokio::test]
+async fn keeps_reconnecting_where_a_failed_login_still_gets_in() {
+    // Like most public networks: a failed account login is reported, and
+    // the connection carries on without the account.
+    let (listener, port) = listen().await;
+    let (events_tx, mut events) = unbounded_channel();
+    let mut settings = config("127.0.0.1", port, false, false);
+    settings.registration.sasl = Some(Sasl {
+        account: "tester".into(),
+        password: "wrong".into(),
+    });
+    let (handle, task) = spawn(&tokio::runtime::Handle::current(), 13, settings, events_tx);
+
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut server = FakeServer::new(stream);
+    server.expect("CAP LS 302").await;
+    server.expect("NICK tester").await;
+    server.expect("USER tester 0 * :Test User").await;
+    server.send(":irc.test CAP * LS :sasl").await;
+    server.expect("CAP REQ sasl").await;
+    server.send(":irc.test CAP tester ACK :sasl").await;
+    server.expect("AUTHENTICATE PLAIN").await;
+    server.send("AUTHENTICATE +").await;
+    server
+        .expect("AUTHENTICATE dGVzdGVyAHRlc3RlcgB3cm9uZw==")
+        .await;
+    server
+        .send(":irc.test 904 tester :SASL authentication failed")
+        .await;
+    server.expect("CAP END").await;
+    server.send(":irc.test 001 tester :Welcome").await;
+    server.expect("JOIN #test").await;
+    server.send("ERROR :Closing Link: host (Restarting)").await;
+    drop(server);
+
+    let lost = wait_for(&mut events, |event| {
+        matches!(event, NetEvent::Refused(_) | NetEvent::Disconnected { .. })
+    })
+    .await;
+    assert_eq!(
+        lost,
+        NetEvent::Disconnected {
+            reason: "Server closed the connection: Closing Link: host (Restarting)".into(),
+            reconnect_in: Some(Duration::from_millis(50)),
+        }
+    );
+    let (stream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    let mut server = FakeServer::new(stream);
+    server.expect("CAP LS 302").await;
+    handle.quit(None);
+    drop(server);
+    timeout(WAIT, task).await.unwrap().unwrap();
 }

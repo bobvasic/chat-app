@@ -939,7 +939,11 @@ impl Network {
         view: View,
         out: &mut Vec<Change>,
     ) {
-        let text = msg.params.get(1..).unwrap_or_default().join(" ");
+        let text = match msg.command.as_str() {
+            // User counts: the numbers come again in the sentence after them.
+            "265" | "266" => msg.params.last().cloned().unwrap_or_default(),
+            _ => msg.params.get(1..).unwrap_or_default().join(" "),
+        };
         if !text.is_empty() {
             self.push_line(
                 index,
@@ -1685,6 +1689,18 @@ mod tests {
         let changes = feed(&mut state, ":op!o@h KICK #rust dave :behave");
         assert_eq!(lines(&changes)[0].1.text, "dave was kicked by op (behave)");
         assert_eq!(nicks(&state, id), ["alice"]);
+    }
+
+    #[test]
+    fn user_counts_show_only_their_sentence() {
+        let mut state = state();
+        let changes = feed(
+            &mut state,
+            ":srv 265 alice 12 34 :Current local users 12, max 34",
+        );
+        assert_eq!(lines(&changes)[0].1.text, "Current local users 12, max 34");
+        let changes = feed(&mut state, ":srv 251 alice :There are 5 users");
+        assert_eq!(lines(&changes)[0].1.text, "There are 5 users");
     }
 
     #[test]

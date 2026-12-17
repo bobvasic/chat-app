@@ -4,5 +4,6 @@
     <file compressed="true">style.css</file>
     <file alias="icons/scalable/apps/io.github.bobvasic.ChatApp.svg">icons/hicolor/scalable/apps/io.github.bobvasic.ChatApp.svg</file>
     <file alias="icons/symbolic/apps/io.github.bobvasic.ChatApp-symbolic.svg">icons/hicolor/symbolic/apps/io.github.bobvasic.ChatApp-symbolic.svg</file>
+    <file alias="icons/scalable/actions/chat-app-sparkle-symbolic.svg">icons/actions/chat-app-sparkle-symbolic.svg</file>
   </gresource>
 </gresources>

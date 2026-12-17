@@ -2,6 +2,7 @@
 //! model. Nothing in this library depends on the user interface, so all of it is
 //! covered by unit tests.
 
+pub mod cloud;
 pub mod config;
 pub mod input;
 pub mod irc;

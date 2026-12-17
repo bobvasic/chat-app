@@ -32,6 +32,16 @@ pub enum Action {
     Reconnect,
     Info(String),
     Error(String),
+    /// Summarize the conversation: the last `n` messages, or what is unread.
+    Summarize(Option<usize>),
+    /// Translate `text` into `language` for sending, or, without text, the
+    /// last message from someone else into `language` (or your own language).
+    Translate {
+        language: Option<String>,
+        text: Option<String>,
+    },
+    /// Ask the assistant.
+    Ask(String),
 }
 
 /// The buffer the user typed in.
@@ -88,6 +98,21 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("connect", "", "Connect to this network"),
     ("disconnect", "[reason]", "Disconnect from this network"),
     ("reconnect", "", "Reconnect to this network"),
+    (
+        "summary",
+        "[number of messages]",
+        "Summarize what you missed (cloud)",
+    ),
+    (
+        "translate",
+        "[language] [text]",
+        "Translate the last message, or your text before sending (cloud)",
+    ),
+    (
+        "ai",
+        "<question>",
+        "Ask the assistant, with this conversation as context (cloud)",
+    ),
     ("help", "", "Show this list"),
 ];
 
@@ -302,6 +327,30 @@ fn command(name: &str, args: &str, ctx: &Context) -> Vec<Action> {
             (!args.is_empty()).then(|| args.to_string()),
         )],
         "reconnect" => vec![Action::Reconnect],
+        "summary" | "catchup" => match words.next() {
+            None => vec![Action::Summarize(None)],
+            Some(count) => match count.parse::<usize>() {
+                Ok(count) if count > 0 => vec![Action::Summarize(Some(count.min(500)))],
+                _ => usage("summary"),
+            },
+        },
+        "translate" | "tr" => match split_first(args) {
+            (None, _) => vec![Action::Translate {
+                language: None,
+                text: None,
+            }],
+            (Some(language), text) => vec![Action::Translate {
+                language: Some(language.to_string()),
+                text: text.map(str::to_string),
+            }],
+        },
+        "ai" | "ask" => {
+            if args.is_empty() {
+                usage("ai")
+            } else {
+                vec![Action::Ask(args.to_string())]
+            }
+        }
         "help" => help(),
         other => raw(&format!("{} {args}", other.to_ascii_uppercase()), "quote"),
     }
@@ -667,6 +716,45 @@ mod tests {
         );
         assert_eq!(plan("/disconnect", &ctx), [Action::Disconnect(None)]);
         assert_eq!(plan("/help", &ctx).len(), COMMANDS.len() + 2);
+    }
+
+    #[test]
+    fn cloud_commands() {
+        let isupport = ISupport::default();
+        let ctx = channel_ctx(&isupport);
+        assert_eq!(plan("/summary", &ctx), [Action::Summarize(None)]);
+        assert_eq!(plan("/catchup 80", &ctx), [Action::Summarize(Some(80))]);
+        assert_eq!(plan("/summary 9999", &ctx), [Action::Summarize(Some(500))]);
+        assert!(matches!(
+            plan("/summary lots", &ctx)[..],
+            [Action::Error(_)]
+        ));
+        assert_eq!(
+            plan("/translate", &ctx),
+            [Action::Translate {
+                language: None,
+                text: None
+            }]
+        );
+        assert_eq!(
+            plan("/tr German good morning all", &ctx),
+            [Action::Translate {
+                language: Some("German".into()),
+                text: Some("good morning all".into())
+            }]
+        );
+        assert_eq!(
+            plan("/translate Croatian", &ctx),
+            [Action::Translate {
+                language: Some("Croatian".into()),
+                text: None
+            }]
+        );
+        assert_eq!(
+            plan("/ai what is going on?", &ctx),
+            [Action::Ask("what is going on?".into())]
+        );
+        assert!(matches!(plan("/ai", &ctx)[..], [Action::Error(_)]));
     }
 
     #[test]

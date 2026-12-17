@@ -14,6 +14,7 @@ A fast, native IRC client for the Linux desktop.
 - **Fast typing:** Tab completes nicknames, channels and commands; Up and Down bring back what you typed; Page Up and Page Down scroll the conversation.
 - **At home on your desktop:** follows your light or dark style and accent colour, and fits narrow windows by showing one pane at a time.
 - **Never floods you off the server:** long pastes are split and paced.
+- **Smart features** with the optional cloud service: catch-up summaries of what you missed, translation both ways, an assistant that knows the conversation, and link previews.
 
 ![Dark style](docs/screenshots/channel-dark.png)
 
@@ -41,6 +42,17 @@ To try it without installing, run `cargo run --release`.
 
 Press **Add a Network** (or <kbd>Ctrl</kbd>+<kbd>N</kbd>), enter the server address and a nickname, and list the channels you want to join. If your nickname is registered, fill in the account name and password so Chat App logs you in when it connects.
 
+## Smart features
+
+With the optional cloud service (see [`cloud/`](cloud/README.md)), Chat App can:
+
+- **Catch you up:** press the ✦ button in a channel, or type `/summary`, for a short summary of the messages you missed. The points that mention you come first.
+- **Translate:** `/translate` translates the last message into your language. `/translate German good morning` puts the German translation in the message box so you can check it before sending. You can also right-click selected text and choose **Translate Selection**.
+- **Answer questions:** `/ai what did they decide?` asks the assistant, which sees the recent conversation.
+- **Preview links:** a line under each link shows the page's title and description. The service fetches the page, so the site never sees your address.
+
+To turn them on, open **Preferences**, enter the service address and your device token under **Cloud**, press ✓ on each field, and use **Test** to check the connection. Your language for summaries and translations is set there too.
+
 ## Commands
 
 Type these in the message box. Anything else that starts with `/`, such as `/motd` or `/ns info`, goes to the server as it is. To send a message that starts with a slash, begin it with two: `//like this`.
@@ -65,6 +77,9 @@ Type these in the message box. Anything else that starts with `/`, such as `/mot
 | `/quote line` | Send a raw IRC command |
 | `/clear`, `/close` | Clear the window, or close it (leaving the channel) |
 | `/connect`, `/disconnect`, `/reconnect` | Manage the current network's connection |
+| `/summary [count]` | Summarize what you missed (cloud) |
+| `/translate [language] [text]` | Translate the last message, or your text before sending (cloud) |
+| `/ai question` | Ask the assistant about anything, or about the conversation (cloud) |
 | `/help` | List the commands |
 
 ## Keyboard shortcuts
@@ -83,7 +98,9 @@ Type these in the message box. Anything else that starts with `/`, such as `/mot
 
 ## Settings and privacy
 
-Settings live in `~/.config/chat-app/config.toml`. Passwords are stored there in plain text, and the file can be read only by your user account. Chat App answers `VERSION` requests with its name and version only.
+Settings live in `~/.config/chat-app/config.toml`. Passwords and the device token are stored there in plain text, and the file can be read only by your user account. Chat App answers `VERSION` requests with its name and version only.
+
+The smart features send the cloud service only what each one needs: the messages to summarize, the text to translate, or your question with the recent conversation, each when you ask for it. While link previews are on, the links in incoming messages are sent too; you can turn them off under **Cloud**. Nothing is sent while the cloud service is not set up.
 
 ## Development
 
@@ -102,5 +119,7 @@ The connection tests run the real network code against a scripted server on your
 | `src/model.rs` | Networks, conversations and users, updated from protocol messages |
 | `src/input.rs` | Commands, tab completion and splitting long messages |
 | `src/config.rs` | Saved settings |
+| `src/cloud.rs` | Client for the cloud service |
 | `src/ui/` | The window |
-| `tests/` | Connection tests against a local server |
+| `tests/` | Connection and cloud-client tests against local servers |
+| `cloud/` | The optional cloud service: summaries, translation, the assistant, link previews and the owner dashboard |

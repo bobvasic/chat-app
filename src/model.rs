@@ -15,6 +15,8 @@ use crate::net::NetEvent;
 const RECENT_SPEAKERS: usize = 30;
 /// Longest notification text.
 const NOTIFICATION_CHARS: usize = 200;
+/// Spoken lines each conversation keeps for catch-up summaries.
+const HISTORY_LINES: usize = 500;
 
 /// Identifies a buffer for as long as the app runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -73,6 +75,10 @@ pub enum LineKind {
     Topic,
     Info,
     Error,
+    /// An answer from the assistant, a summary or a translation.
+    Assistant,
+    /// What a link in the previous message points to.
+    Preview,
 }
 
 impl LineKind {
@@ -134,6 +140,16 @@ pub struct Buffer {
     pub highlights: u32,
     users: HashMap<String, User>,
     recent: VecDeque<String>,
+    history: VecDeque<Spoken>,
+}
+
+/// A line someone said, kept as plain text for summaries and translation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spoken {
+    pub time: DateTime<Local>,
+    pub nick: String,
+    pub text: String,
+    pub from_self: bool,
 }
 
 impl Buffer {
@@ -148,6 +164,7 @@ impl Buffer {
             highlights: 0,
             users: HashMap::new(),
             recent: VecDeque::new(),
+            history: VecDeque::new(),
         }
     }
 
@@ -162,6 +179,18 @@ impl Buffer {
     /// Nicknames that spoke recently, most recent first.
     pub fn recent_speakers(&self) -> impl Iterator<Item = &str> {
         self.recent.iter().map(String::as_str)
+    }
+
+    /// The last `count` things said here, oldest first.
+    pub fn history(&self, count: usize) -> impl Iterator<Item = &Spoken> {
+        self.history
+            .iter()
+            .skip(self.history.len().saturating_sub(count))
+    }
+
+    /// The newest message from someone else.
+    pub fn last_from_others(&self) -> Option<&Spoken> {
+        self.history.iter().rev().find(|spoken| !spoken.from_self)
     }
 
     fn note_speaker(&mut self, nick: &str) {
@@ -569,6 +598,23 @@ impl Network {
             && let Some(nick) = &line.nick
         {
             buffer.note_speaker(nick);
+        }
+        if line.kind.is_message() && buffer.kind != BufferKind::Server {
+            let text = format::strip(&line.text);
+            let text = if line.kind == LineKind::Action {
+                format!("* {text}")
+            } else {
+                text
+            };
+            buffer.history.push_back(Spoken {
+                time: line.time,
+                nick: line.nick.clone().unwrap_or_default(),
+                text,
+                from_self: line.from_self,
+            });
+            if buffer.history.len() > HISTORY_LINES {
+                buffer.history.pop_front();
+            }
         }
         out.push(Change::Line(buffer.id, line));
     }
@@ -1640,6 +1686,34 @@ mod tests {
         let (_, buffer) = state.buffer(id).unwrap();
         assert_eq!((buffer.unread, buffer.highlights), (2, 1));
         assert_eq!(buffer.recent_speakers().collect::<Vec<_>>(), ["bob"]);
+    }
+
+    #[test]
+    fn keeps_spoken_history_for_summaries() {
+        let mut state = state();
+        let id = joined(&mut state, "#rust");
+        feed(&mut state, ":bob!b@h PRIVMSG #rust :\u{2}hello\u{2} all");
+        feed(&mut state, ":carol!c@h JOIN #rust");
+        feed(
+            &mut state,
+            ":carol!c@h PRIVMSG #rust :\u{1}ACTION waves\u{1}",
+        );
+        state.own_message(NET, "#rust", "hi bob", LineKind::Message);
+        let (_, buffer) = state.buffer(id).unwrap();
+        let history: Vec<(&str, &str)> = buffer
+            .history(10)
+            .map(|spoken| (spoken.nick.as_str(), spoken.text.as_str()))
+            .collect();
+        assert_eq!(
+            history,
+            [
+                ("bob", "hello all"),
+                ("carol", "* waves"),
+                ("alice", "hi bob")
+            ]
+        );
+        assert_eq!(buffer.history(1).count(), 1);
+        assert_eq!(buffer.last_from_others().unwrap().nick, "carol");
     }
 
     #[test]

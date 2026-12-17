@@ -215,6 +215,7 @@ pub fn preferences(
     current: &Preferences,
     current_font: Option<pango::FontDescription>,
     on_change: impl Fn(Preferences) + 'static,
+    test_cloud: impl Fn(String, String, Box<dyn FnOnce(Result<String, String>)>) + 'static,
 ) {
     let state = Rc::new(RefCell::new(current.clone()));
     let changed: Rc<dyn Fn()> = {
@@ -288,6 +289,7 @@ pub fn preferences(
         .build();
     {
         let font_button = font_button.clone();
+        let (state, changed) = (state.clone(), changed.clone());
         reset.connect_clicked(move |_| {
             state.borrow_mut().font.clear();
             changed();
@@ -316,12 +318,119 @@ pub fn preferences(
         ],
     ));
     page.add(&group("Notifications", None, &[notifications.upcast_ref()]));
+    page.add(&cloud_group(current, &state, &changed, test_cloud));
     let dialog = adw::PreferencesDialog::builder()
         .title("Preferences")
         .search_enabled(false)
         .build();
     dialog.add(&page);
     dialog.present(Some(parent));
+}
+
+/// Settings for the cloud features: catch-up summaries, translation, the
+/// assistant and link previews.
+fn cloud_group(
+    current: &Preferences,
+    state: &Rc<RefCell<Preferences>>,
+    changed: &Rc<dyn Fn()>,
+    test_cloud: impl Fn(String, String, Box<dyn FnOnce(Result<String, String>)>) + 'static,
+) -> adw::PreferencesGroup {
+    let address = adw::EntryRow::builder()
+        .title("Service address")
+        .text(&current.cloud_url)
+        .show_apply_button(true)
+        .build();
+    let token = adw::PasswordEntryRow::builder()
+        .title("Device token")
+        .text(&current.cloud_token)
+        .show_apply_button(true)
+        .build();
+    let language = adw::EntryRow::builder()
+        .title("Your language, for summaries and translations")
+        .text(&current.language)
+        .show_apply_button(true)
+        .build();
+    let previews = switch_row(
+        "Show link previews",
+        "The cloud service fetches the page, so sites don't see your address",
+        current.link_previews,
+    );
+    let check = adw::ActionRow::builder()
+        .title("Connection")
+        .subtitle("Not checked yet")
+        .build();
+    let test_button = gtk::Button::builder()
+        .label("Test")
+        .valign(gtk::Align::Center)
+        .build();
+    check.add_suffix(&test_button);
+
+    {
+        let (state, changed) = (state.clone(), changed.clone());
+        address.connect_apply(move |row| {
+            state.borrow_mut().cloud_url = row.text().trim().to_string();
+            changed();
+        });
+    }
+    {
+        let (state, changed) = (state.clone(), changed.clone());
+        token.connect_apply(move |row| {
+            state.borrow_mut().cloud_token = row.text().trim().to_string();
+            changed();
+        });
+    }
+    {
+        let (state, changed) = (state.clone(), changed.clone());
+        language.connect_apply(move |row| {
+            let text = row.text().trim().to_string();
+            state.borrow_mut().language = if text.is_empty() {
+                "English".to_string()
+            } else {
+                text
+            };
+            changed();
+        });
+    }
+    {
+        let (state, changed) = (state.clone(), changed.clone());
+        previews.connect_active_notify(move |row| {
+            state.borrow_mut().link_previews = row.is_active();
+            changed();
+        });
+    }
+    {
+        let (address, token, check) = (address.clone(), token.clone(), check.clone());
+        test_button.connect_clicked(move |button| {
+            button.set_sensitive(false);
+            check.set_subtitle("Checking…");
+            let (check, button) = (check.clone(), button.clone());
+            test_cloud(
+                address.text().trim().to_string(),
+                token.text().trim().to_string(),
+                Box::new(move |result| {
+                    button.set_sensitive(true);
+                    match result {
+                        Ok(device) => check.set_subtitle(&format!("Connected as {device}")),
+                        Err(problem) => check.set_subtitle(&problem),
+                    }
+                }),
+            );
+        });
+    }
+
+    group(
+        "Cloud",
+        Some(
+            "Catch-up summaries, translation, the assistant and link previews. Press ✓ after changing a field.",
+        ),
+        &[
+            address.upcast_ref(),
+            token.upcast_ref(),
+            language.upcast_ref(),
+            previews.upcast_ref(),
+            check.upcast_ref(),
+        ],
+    )
 }
 
 /// Asks before removing a network.

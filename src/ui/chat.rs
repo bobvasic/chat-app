@@ -49,6 +49,8 @@ struct Tags {
     monospace: gtk::TextTag,
     link: gtk::TextTag,
     mention: gtk::TextTag,
+    assistant: gtk::TextTag,
+    preview_title: gtk::TextTag,
 }
 
 pub struct ChatView {
@@ -129,6 +131,14 @@ impl ChatView {
                     .underline(pango::Underline::Single)
                     .build()),
                 mention: add(named("mention")),
+                assistant: add(gtk::TextTag::builder()
+                    .name("assistant")
+                    .weight(700)
+                    .build()),
+                preview_title: add(gtk::TextTag::builder()
+                    .name("preview-title")
+                    .weight(600)
+                    .build()),
             }
         };
 
@@ -272,7 +282,12 @@ impl ChatView {
         );
         self.insert_who(&buffer, &mut end, line);
         buffer.insert(&mut end, "\t");
-        self.insert_body(&buffer, &mut end, line);
+        let mut parts = line.text.split('\n');
+        self.insert_body(&buffer, &mut end, line, parts.next().unwrap_or_default());
+        for part in parts {
+            buffer.insert(&mut end, "\n\t\t");
+            self.insert_continuation(&buffer, &mut end, line, part);
+        }
         buffer.insert(&mut end, "\n");
 
         let first = buffer.iter_at_offset(start);
@@ -330,10 +345,12 @@ impl ChatView {
                 );
             }
             LineKind::Error => buffer.insert_with_tags(iter, "!", &[&self.tags.error]),
+            LineKind::Assistant => buffer.insert_with_tags(iter, "✦", &[&self.tags.assistant]),
             kind => {
                 let mark = match kind {
                     LineKind::Action => "*",
                     LineKind::Join => "→",
+                    LineKind::Preview => "↳",
                     LineKind::Part | LineKind::Quit | LineKind::Kick => "←",
                     _ => "•",
                 };
@@ -342,35 +359,71 @@ impl ChatView {
         }
     }
 
-    fn insert_body(&mut self, buffer: &gtk::TextBuffer, iter: &mut gtk::TextIter, line: &Line) {
+    fn insert_body(
+        &mut self,
+        buffer: &gtk::TextBuffer,
+        iter: &mut gtk::TextIter,
+        line: &Line,
+        text: &str,
+    ) {
         let nick = line.nick.as_deref().unwrap_or_default();
         match line.kind {
-            LineKind::Message | LineKind::Notice | LineKind::Info => {
-                self.insert_formatted(buffer, iter, &line.text, &[]);
+            LineKind::Message | LineKind::Notice | LineKind::Info | LineKind::Assistant => {
+                self.insert_formatted(buffer, iter, text, &[]);
             }
             LineKind::Action => {
                 let action = self.tags.action.clone();
                 let nick_tag = self.nick_tag(nick, line.from_self);
                 buffer.insert_with_tags(iter, &format!("{nick} "), &[&action, &nick_tag]);
-                self.insert_formatted(buffer, iter, &line.text, &[action]);
+                self.insert_formatted(buffer, iter, text, &[action]);
             }
             LineKind::Error => {
                 let error = self.tags.error.clone();
-                self.insert_formatted(buffer, iter, &line.text, &[error]);
+                self.insert_formatted(buffer, iter, text, &[error]);
+            }
+            LineKind::Preview => {
+                // "Title · Site — description": the title stands out.
+                let event = self.tags.event.clone();
+                let (title, rest) = match text.split_once(" — ") {
+                    Some((title, description)) => (title, format!(" — {description}")),
+                    None => (text, String::new()),
+                };
+                let title_tag = self.tags.preview_title.clone();
+                self.insert_formatted(buffer, iter, title, &[title_tag]);
+                self.insert_formatted(buffer, iter, &rest, &[event]);
             }
             _ => {
                 // Events: the nickname in its colour, the rest dimmed.
                 let event = self.tags.event.clone();
-                match line.text.strip_prefix(nick).filter(|_| !nick.is_empty()) {
+                match text.strip_prefix(nick).filter(|_| !nick.is_empty()) {
                     Some(rest) => {
                         let nick_tag = self.nick_tag(nick, line.from_self);
                         buffer.insert_with_tags(iter, nick, &[&nick_tag]);
                         self.insert_formatted(buffer, iter, rest, &[event]);
                     }
-                    None => self.insert_formatted(buffer, iter, &line.text, &[event]),
+                    None => self.insert_formatted(buffer, iter, text, &[event]),
                 }
             }
         }
+    }
+
+    /// Further lines of a multi-line message, in the message's style.
+    fn insert_continuation(
+        &mut self,
+        buffer: &gtk::TextBuffer,
+        iter: &mut gtk::TextIter,
+        line: &Line,
+        text: &str,
+    ) {
+        let base = match line.kind {
+            LineKind::Action => vec![self.tags.action.clone()],
+            LineKind::Error => vec![self.tags.error.clone()],
+            LineKind::Message | LineKind::Notice | LineKind::Info | LineKind::Assistant => {
+                Vec::new()
+            }
+            _ => vec![self.tags.event.clone()],
+        };
+        self.insert_formatted(buffer, iter, text, &base);
     }
 
     /// Inserts text with IRC formatting codes applied and links marked.
@@ -476,6 +529,9 @@ impl ChatView {
         }
         self.tags
             .own_nick
+            .set_foreground_rgba(Some(&theme.own_nick));
+        self.tags
+            .assistant
             .set_foreground_rgba(Some(&theme.own_nick));
         self.tags.link.set_foreground_rgba(Some(&theme.link));
         self.tags.notice.set_foreground_rgba(Some(&theme.notice));

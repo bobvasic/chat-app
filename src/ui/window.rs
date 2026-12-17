@@ -8,6 +8,7 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use adw::prelude::*;
+use chat_app::cloud::{CloudClient, CloudLine};
 use chat_app::config::{Config, NetworkConfig, Preferences};
 use chat_app::input::{self, Action, Context, SayKind};
 use chat_app::irc::{Message, ctcp, format};
@@ -26,6 +27,12 @@ use super::users::UserList;
 const NOT_CONNECTED: &str = "Not connected. Use Connect in the menu, or type /connect.";
 const SAVE_DELAY: Duration = Duration::from_secs(2);
 const HISTORY: usize = 200;
+const CLOUD_OFF: &str =
+    "Cloud features are off. Add the service address and your device token in Preferences.";
+/// Link previews requested at once, at most.
+const MAX_PENDING_PREVIEWS: usize = 4;
+/// Messages given as context to the assistant.
+const ASK_CONTEXT_LINES: usize = 30;
 
 type Shared = Rc<RefCell<App>>;
 type WeakApp = Weak<RefCell<App>>;
@@ -134,6 +141,7 @@ struct Widgets {
     menu_button: gtk::MenuButton,
     entry: gtk::Entry,
     nick_button: gtk::Button,
+    catch_up_button: gtk::Button,
     font_css: gtk::CssProvider,
 }
 
@@ -160,6 +168,11 @@ pub struct App {
     join_keys: HashMap<(NetworkId, String), String>,
     users_wanted: bool,
     save_scheduled: bool,
+    cloud: Option<CloudClient>,
+    previews_seen: HashSet<(BufferId, String)>,
+    previews_pending: usize,
+    /// Unread messages a conversation had when it was opened, for catch-up.
+    unread_when_opened: HashMap<BufferId, u32>,
     weak: WeakApp,
 }
 
@@ -198,6 +211,10 @@ impl App {
             focus_on_join: HashSet::new(),
             join_keys: HashMap::new(),
             users_wanted: true,
+            cloud: None,
+            previews_seen: HashSet::new(),
+            previews_pending: 0,
+            unread_when_opened: HashMap::new(),
             save_scheduled: false,
             weak: Weak::new(),
         }));
@@ -217,6 +234,7 @@ impl App {
             self.w.window.maximize();
         }
         self.apply_preferences(&preferences);
+        self.update_cloud();
 
         for network in self.config.networks.clone() {
             self.add_network_entry(network);
@@ -457,7 +475,10 @@ impl App {
                     }
                     layout = true;
                 }
-                Change::Line(id, line) => self.chat.append(id, &line),
+                Change::Line(id, line) => {
+                    self.chat.append(id, &line);
+                    self.maybe_preview(id, &line);
+                }
                 Change::Topic(id) => {
                     if self.current == Some(id) {
                         self.update_header();
@@ -515,6 +536,11 @@ impl App {
             self.completion = None;
         }
         self.sidebar.select(Some(id));
+        if let Some((_, buffer)) = self.state.buffer(id)
+            && buffer.unread > 0
+        {
+            self.unread_when_opened.insert(id, buffer.unread);
+        }
         let changes = self.state.set_view(Some(id), self.w.window.is_active());
         self.apply(changes);
         self.withdraw_notification(id);
@@ -587,6 +613,9 @@ impl App {
 
         let channel = buffer.kind == BufferKind::Channel;
         self.w.users_button.set_visible(channel);
+        self.w
+            .catch_up_button
+            .set_visible(self.cloud.is_some() && buffer.kind != BufferKind::Server);
         let show_users = channel && self.users_wanted && !self.w.users_split.is_collapsed();
         if self.w.users_split.shows_sidebar() != show_users {
             self.w.users_split.set_show_sidebar(show_users);
@@ -771,6 +800,9 @@ impl App {
             Action::Reconnect => self.reconnect(network),
             Action::Info(text) => self.local(buffer, LineKind::Info, &text),
             Action::Error(text) => self.local(buffer, LineKind::Error, &text),
+            Action::Summarize(count) => self.summarize(buffer, count),
+            Action::Translate { language, text } => self.translate(buffer, language, text),
+            Action::Ask(question) => self.ask(buffer, &question),
         }
     }
 
@@ -1057,6 +1089,278 @@ impl App {
         self.w.entry.set_position(-1);
     }
 
+    // ----- cloud features -----
+
+    /// Rebuilds the cloud client from the preferences.
+    fn update_cloud(&mut self) {
+        let preferences = &self.config.preferences;
+        self.cloud = CloudClient::new(&preferences.cloud_url, &preferences.cloud_token);
+        self.update_header();
+    }
+
+    /// The cloud client, or an explanation in `buffer` when it is not set up.
+    fn cloud_for(&mut self, buffer: BufferId) -> Option<CloudClient> {
+        if self.cloud.is_none() {
+            self.local(buffer, LineKind::Error, CLOUD_OFF);
+        }
+        self.cloud.clone()
+    }
+
+    /// Runs a cloud request on the network runtime and hands the result back
+    /// to the window.
+    fn run_cloud<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+        done: impl FnOnce(&mut App, T) + 'static,
+    ) {
+        let task = self.runtime.spawn(work);
+        let weak = self.weak.clone();
+        glib::spawn_future_local(async move {
+            let Ok(result) = task.await else {
+                return;
+            };
+            if let Some(shared) = weak.upgrade() {
+                done(&mut shared.borrow_mut(), result);
+            }
+        });
+    }
+
+    /// The conversation's name, our nick and its last `count` messages.
+    fn conversation(
+        &self,
+        buffer: BufferId,
+        count: usize,
+    ) -> Option<(String, String, Vec<CloudLine>)> {
+        let (network, conversation) = self.state.buffer(buffer)?;
+        let lines = conversation
+            .history(count)
+            .map(|spoken| CloudLine {
+                time: spoken.time.format("%H:%M").to_string(),
+                nick: spoken.nick.clone(),
+                text: spoken.text.clone(),
+            })
+            .collect();
+        Some((conversation.name.clone(), network.nick.clone(), lines))
+    }
+
+    fn summarize(&mut self, buffer: BufferId, count: Option<usize>) {
+        let Some(kind) = self.state.buffer(buffer).map(|(_, b)| b.kind) else {
+            return;
+        };
+        if kind == BufferKind::Server {
+            self.local(
+                buffer,
+                LineKind::Error,
+                "Summaries work in channels and private conversations.",
+            );
+            return;
+        }
+        let Some(client) = self.cloud_for(buffer) else {
+            return;
+        };
+        // What was unread when the conversation was opened, or the last 50.
+        let unread = self.unread_when_opened.get(&buffer).copied().unwrap_or(0) as usize;
+        let count = count.unwrap_or(if unread >= 5 { unread.min(500) } else { 50 });
+        let Some((conversation, nick, lines)) = self.conversation(buffer, count) else {
+            return;
+        };
+        if lines.is_empty() {
+            self.local(buffer, LineKind::Info, "Nothing to summarize yet.");
+            return;
+        }
+        let language = self.config.preferences.language.clone();
+        self.local(
+            buffer,
+            LineKind::Info,
+            &format!("Summarizing the last {} messages…", lines.len()),
+        );
+        self.run_cloud(
+            async move {
+                client
+                    .summarize(&conversation, &lines, &nick, &language)
+                    .await
+            },
+            move |app, result| match result {
+                Ok(summary) => {
+                    app.local(buffer, LineKind::Assistant, &format!("Catch-up\n{summary}"))
+                }
+                Err(err) => app.local(buffer, LineKind::Error, &err.0),
+            },
+        );
+    }
+
+    fn translate(&mut self, buffer: BufferId, language: Option<String>, text: Option<String>) {
+        if let Some(language) = &language
+            && !language.chars().all(|c| c.is_alphabetic() || c == '-')
+        {
+            self.local(
+                buffer,
+                LineKind::Error,
+                "Name the language in words, like /translate German.",
+            );
+            return;
+        }
+        let Some(client) = self.cloud_for(buffer) else {
+            return;
+        };
+        let target = language.unwrap_or_else(|| self.config.preferences.language.clone());
+        match text {
+            // Your own text: the translation goes into the message box to check and send.
+            Some(text) => {
+                self.local(
+                    buffer,
+                    LineKind::Info,
+                    &format!("Translating into {target}…"),
+                );
+                self.run_cloud(
+                    async move { client.translate(&text, &target).await },
+                    move |app, result| match result {
+                        Ok(translation) if app.current == Some(buffer) => {
+                            app.w.entry.set_text(&translation);
+                            app.w.entry.grab_focus();
+                            app.w.entry.set_position(-1);
+                        }
+                        Ok(translation) => app.local(buffer, LineKind::Assistant, &translation),
+                        Err(err) => app.local(buffer, LineKind::Error, &err.0),
+                    },
+                );
+            }
+            // Otherwise the newest message from someone else.
+            None => {
+                let last = self
+                    .state
+                    .buffer(buffer)
+                    .and_then(|(_, b)| b.last_from_others())
+                    .map(|spoken| (spoken.nick.clone(), spoken.text.clone()));
+                let Some((nick, original)) = last else {
+                    self.local(
+                        buffer,
+                        LineKind::Info,
+                        "There is no message to translate yet.",
+                    );
+                    return;
+                };
+                self.run_cloud(
+                    async move { client.translate(&original, &target).await },
+                    move |app, result| match result {
+                        Ok(translation) => app.local(
+                            buffer,
+                            LineKind::Assistant,
+                            &format!("{nick}: {translation}"),
+                        ),
+                        Err(err) => app.local(buffer, LineKind::Error, &err.0),
+                    },
+                );
+            }
+        }
+    }
+
+    fn translate_selection(&mut self) {
+        let Some(buffer) = self.current else {
+            return;
+        };
+        let text_buffer = self.chat.view.buffer();
+        let Some((start, end)) = text_buffer.selection_bounds() else {
+            self.toast("Select some text to translate first.");
+            return;
+        };
+        let selected = text_buffer.text(&start, &end, false).to_string();
+        let selected = selected.trim();
+        if selected.is_empty() {
+            return;
+        }
+        let Some(client) = self.cloud_for(buffer) else {
+            return;
+        };
+        let text = selected.to_string();
+        let target = self.config.preferences.language.clone();
+        self.run_cloud(
+            async move { client.translate(&text, &target).await },
+            move |app, result| match result {
+                Ok(translation) => app.local(buffer, LineKind::Assistant, &translation),
+                Err(err) => app.local(buffer, LineKind::Error, &err.0),
+            },
+        );
+    }
+
+    fn ask(&mut self, buffer: BufferId, question: &str) {
+        let Some(client) = self.cloud_for(buffer) else {
+            return;
+        };
+        let (conversation, nick, lines) = self
+            .conversation(buffer, ASK_CONTEXT_LINES)
+            .unwrap_or_default();
+        let question = question.to_string();
+        self.local(buffer, LineKind::Info, &format!("You asked: {question}"));
+        self.run_cloud(
+            async move { client.ask(&question, &conversation, &lines, &nick).await },
+            move |app, result| match result {
+                Ok(answer) => app.local(buffer, LineKind::Assistant, &answer),
+                Err(err) => app.local(buffer, LineKind::Error, &err.0),
+            },
+        );
+    }
+
+    /// Shows what the first link in a message points to, once per link.
+    fn maybe_preview(&mut self, buffer: BufferId, line: &chat_app::model::Line) {
+        if !self.config.preferences.link_previews || !line.kind.is_message() {
+            return;
+        }
+        let Some(client) = self.cloud.clone() else {
+            return;
+        };
+        if self
+            .state
+            .buffer(buffer)
+            .is_none_or(|(_, b)| b.kind == BufferKind::Server)
+        {
+            return;
+        }
+        let plain = format::strip(&line.text);
+        let Some(range) = format::find_urls(&plain).into_iter().next() else {
+            return;
+        };
+        let mut link = plain[range].to_string();
+        if link.to_ascii_lowercase().starts_with("www.") {
+            link = format!("https://{link}");
+        }
+        if self.previews_pending >= MAX_PENDING_PREVIEWS
+            || !self.previews_seen.insert((buffer, link.clone()))
+        {
+            return;
+        }
+        self.previews_pending += 1;
+        self.run_cloud(
+            async move { client.preview(&link).await },
+            move |app, result| {
+                app.previews_pending = app.previews_pending.saturating_sub(1);
+                match result {
+                    Ok(Some(preview)) => {
+                        app.local(buffer, LineKind::Preview, &preview.summary_line())
+                    }
+                    Ok(None) => {}
+                    Err(err) => log::debug!("No link preview: {err}"),
+                }
+            },
+        );
+    }
+
+    /// Checks the cloud settings from the preferences window.
+    fn test_cloud(
+        &self,
+        url: String,
+        token: String,
+        report: Box<dyn FnOnce(Result<String, String>)>,
+    ) {
+        let Some(client) = CloudClient::new(&url, &token) else {
+            report(Err("Enter an https:// address and the device token.".into()));
+            return;
+        };
+        self.run_cloud(async move { client.me().await }, move |_, result| {
+            report(result.map_err(|err| err.0));
+        });
+    }
+
     // ----- preferences and settings -----
 
     fn apply_preferences(&mut self, preferences: &Preferences) {
@@ -1077,6 +1381,12 @@ impl App {
             &self.config.preferences,
             self.chat.current_font(),
             move |preferences| with_app(&weak, (), |app| app.set_preferences(preferences)),
+            {
+                let weak = self.weak.clone();
+                move |url, token, report| {
+                    with_app(&weak, (), |app| app.test_cloud(url, token, report));
+                }
+            },
         );
     }
 
@@ -1089,6 +1399,7 @@ impl App {
             window_maximized: stored.window_maximized,
             ..preferences
         };
+        self.update_cloud();
         self.schedule_save();
     }
 
@@ -1214,8 +1525,15 @@ fn build_widgets(
         .tooltip_text("Conversation Menu")
         .build();
     let content_header = adw::HeaderBar::builder().title_widget(&title).build();
+    let catch_up_button = gtk::Button::builder()
+        .icon_name("chat-app-sparkle-symbolic")
+        .tooltip_text("Catch Up: summarize what you missed")
+        .action_name("win.catch-up")
+        .visible(false)
+        .build();
     content_header.pack_end(&menu_button);
     content_header.pack_end(&users_button);
+    content_header.pack_end(&catch_up_button);
 
     let users_split = adw::OverlaySplitView::builder()
         .sidebar_position(gtk::PackType::End)
@@ -1337,6 +1655,7 @@ fn build_widgets(
         menu_button,
         entry,
         nick_button,
+        catch_up_button,
         font_css,
     }
 }
@@ -1389,6 +1708,12 @@ fn connect_signals(shared: &Shared) {
             forward_typing(controller, &entry, key, modifiers)
         });
         app.chat.view.add_controller(keys);
+        let extra = gio::Menu::new();
+        extra.append(
+            Some("_Translate Selection"),
+            Some("win.translate-selection"),
+        );
+        app.chat.view.set_extra_menu(Some(&extra));
     }
     {
         let weak = weak.clone();
@@ -1488,6 +1813,12 @@ fn install_actions(shared: &Shared) {
         app.w.entry.grab_focus();
     });
     add("preferences", App::show_preferences);
+    add("catch-up", |app| {
+        if let Some(id) = app.current {
+            app.summarize(id, None);
+        }
+    });
+    add("translate-selection", App::translate_selection);
     add("about", |app| dialogs::about(&app.w.window));
 
     let quit = gio::SimpleAction::new("quit", None);

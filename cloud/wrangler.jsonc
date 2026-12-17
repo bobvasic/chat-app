@@ -3,6 +3,11 @@
   "main": "build/worker/shim.mjs",
   "compatibility_date": "2026-12-17",
   "workers_dev": true,
+  // Private networks' own domains (see NETWORKS below).
+  "routes": [
+    { "pattern": "raptorlabs.chat", "custom_domain": true },
+    { "pattern": "irc.raptorlabs.chat", "custom_domain": true }
+  ],
   // Only the deployed version is reachable; no public URLs for other versions.
   "preview_urls": false,
   "build": {
@@ -32,8 +37,8 @@
     { "name": "PREVIEW_LIMIT", "namespace_id": "4102", "simple": { "limit": 60, "period": 60 } },
     { "name": "IRC_CONNECT_LIMIT", "namespace_id": "4103", "simple": { "limit": 20, "period": 60 } }
   ],
-  // The chat network: one object holds every connection, with its own SQLite
-  // database for channels and history.
+  // The chat networks: one object per network holds every connection, with
+  // its own SQLite database for channels, history and member accounts.
   "durable_objects": {
     "bindings": [{ "name": "IRC", "class_name": "IrcNetwork" }]
   },
@@ -42,6 +47,19 @@
     "AI_MODEL": "@cf/google/gemma-4-26b-a4b-it",
     "AI_FALLBACK_MODEL": "@cf/openai/gpt-oss-20b",
     // Requests go through the account's default AI gateway: caching, logs and analytics.
-    "AI_GATEWAY": "default"
+    "AI_GATEWAY": "default",
+    // Private networks by id: members only, each on its own domain with its
+    // own members, channels and history. Members are managed on the dashboard.
+    "NETWORKS": {
+      "raptorlabs": {
+        "name": "RaptorLabs",
+        "server": "irc.raptorlabs.chat",
+        "hosts": ["irc.raptorlabs.chat", "raptorlabs.chat"],
+        "lobby": "#raptorlabs",
+        "topic": "RaptorLabs team chat · members only",
+        "history_days": 30,
+        "created": "2026-12-17"
+      }
+    }
   }
 }

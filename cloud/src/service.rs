@@ -10,6 +10,8 @@ use worker::{
 };
 
 use crate::ai::{self, ChatLine, Prompt};
+use crate::irc::Report;
+use crate::networks::{self, NetworkSpec};
 use crate::{MAX_BODY_BYTES, admin, auth, preview, store, valid_language};
 
 /// An error answered to the client as `{"error": "…"}`.
@@ -55,14 +57,23 @@ fn now_millis() -> u64 {
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, ctx: Context) -> worker::Result<Response> {
+    let specs = networks::from_env(&env);
+    let host = req
+        .url()?
+        .host_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if let Some(spec) = networks::for_host(&specs, &host) {
+        return private_host(req, &env, spec).await;
+    }
     let path = req.path();
     if path == "/irc" {
         // The network answers with a WebSocket, passed through untouched.
-        return irc_connect(req, &env).await;
+        return irc_connect(req, &env, network_stub(&env)?).await;
     }
     let method = req.method();
     let result = if path == "/admin" || path.starts_with("/admin/") {
-        admin_route(req, &env, method, &path).await
+        admin_route(req, &env, method, &path, &specs).await
     } else {
         api_route(req, &env, &ctx, method, &path).await
     };
@@ -83,8 +94,47 @@ fn network_stub(env: &Env) -> worker::Result<worker::Stub> {
         .get_by_name_with_location_hint("network", "weur")
 }
 
-/// Hands an IRC client's WebSocket to the network.
-async fn irc_connect(req: Request, env: &Env) -> worker::Result<Response> {
+/// Where a private network lives: its own object, near the public one.
+fn private_stub(env: &Env, spec: &NetworkSpec) -> worker::Result<worker::Stub> {
+    env.durable_object("IRC")?
+        .get_by_name_with_location_hint(&spec.object_name(), "weur")
+}
+
+/// A private network's own domain serves only its IRC address and a page
+/// for browsers that says how to connect.
+async fn private_host(req: Request, env: &Env, spec: &NetworkSpec) -> worker::Result<Response> {
+    let upgrade = req.headers().get("Upgrade")?.unwrap_or_default();
+    if upgrade.eq_ignore_ascii_case("websocket") {
+        return irc_connect(req, env, private_stub(env, spec)?).await;
+    }
+    let mut response = match (req.method(), req.path().as_str()) {
+        (Method::Get | Method::Head, "/") => {
+            let mut page = Response::from_html(networks::landing_page(spec))?;
+            let headers = page.headers_mut();
+            headers.set(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
+            )?;
+            headers.set("Cache-Control", "public, max-age=300")?;
+            page
+        }
+        (Method::Get | Method::Head, "/robots.txt") => {
+            Response::ok("User-agent: *\nDisallow: /\n")?
+        }
+        _ => Response::error("Not found", 404)?,
+    };
+    let headers = response.headers_mut();
+    headers.set("X-Content-Type-Options", "nosniff")?;
+    headers.set("Referrer-Policy", "no-referrer")?;
+    headers.set("X-Robots-Tag", "noindex")?;
+    if headers.get("Cache-Control")?.is_none() {
+        headers.set("Cache-Control", "no-store")?;
+    }
+    Ok(response)
+}
+
+/// Hands an IRC client's WebSocket to a network.
+async fn irc_connect(req: Request, env: &Env, stub: worker::Stub) -> worker::Result<Response> {
     let upgrade = req.headers().get("Upgrade")?.unwrap_or_default();
     if !upgrade.eq_ignore_ascii_case("websocket") {
         return Response::error(
@@ -100,17 +150,40 @@ async fn irc_connect(req: Request, env: &Env) -> worker::Result<Response> {
     if !outcome.success {
         return Response::error("Too many connections. Wait a minute and try again.", 429);
     }
-    network_stub(env)?.fetch_with_request(req).await
+    stub.fetch_with_request(req).await
 }
 
-/// The network's numbers for the dashboard, if it answers.
-async fn network_report(env: &Env) -> Option<crate::irc::Report> {
-    let mut response = network_stub(env)
+/// A network's numbers for the dashboard, if it answers.
+async fn network_report(stub: worker::Result<worker::Stub>) -> Option<Report> {
+    let mut response = stub
         .ok()?
         .fetch_with_str("https://network/report")
         .await
         .ok()?;
     response.json().await.ok()
+}
+
+/// Asks a network to change something; returns its status and answer.
+async fn network_call(
+    stub: &worker::Stub,
+    path: &str,
+    body: Value,
+) -> worker::Result<(u16, Value)> {
+    let mut init = worker::RequestInit::new();
+    init.with_method(Method::Post)
+        .with_body(Some(JsValue::from_str(&body.to_string())));
+    let request = Request::new_with_init(&format!("https://network{path}"), &init)?;
+    let mut response = stub.fetch_with_request(request).await?;
+    let status = response.status_code();
+    let answer = response.json::<Value>().await.unwrap_or(Value::Null);
+    Ok((status, answer))
+}
+
+fn form_field(form: &worker::FormData, name: &str) -> String {
+    match form.get(name) {
+        Some(FormEntry::Field(value)) => value.trim().to_string(),
+        _ => String::new(),
+    }
 }
 
 async fn api_route(
@@ -448,11 +521,27 @@ fn record(env: &Env, ctx: &Context, usage: store::Usage) {
     });
 }
 
+/// What the dashboard shows besides its usual contents.
+enum Extra<'a> {
+    None,
+    /// A device just added, with its token.
+    NewToken(&'a str, &'a str),
+    /// A member account's new access key.
+    NewKey {
+        spec: &'a NetworkSpec,
+        account: &'a str,
+        key: &'a str,
+    },
+    /// Why the last change didn't happen.
+    Notice(&'a str),
+}
+
 async fn admin_route(
     mut req: Request,
     env: &Env,
     method: Method,
     path: &str,
+    specs: &[NetworkSpec],
 ) -> ApiResult<Response> {
     let expected = env
         .secret("ADMIN_PASSWORD")
@@ -470,8 +559,14 @@ async fn admin_route(
 
     let db = env.d1("DB")?;
     let now = now_seconds();
+    if method == Method::Post
+        && let Some(rest) = path.strip_prefix("/admin/networks/")
+    {
+        same_origin(&req)?;
+        return member_route(req, env, &db, now, specs, rest).await;
+    }
     match (method, path) {
-        (Method::Get, "/admin") => dashboard(env, &db, &req, now, None).await,
+        (Method::Get, "/admin") => dashboard(env, &db, &req, now, specs, Extra::None).await,
         (Method::Post, "/admin/devices") => {
             same_origin(&req)?;
             let form = req.form_data().await?;
@@ -486,24 +581,28 @@ async fn admin_route(
             };
             let token = auth::new_token(&random_bytes()?);
             store::create_device(&db, &name, &auth::sha256_hex(&token), now).await?;
-            dashboard(env, &db, &req, now, Some((&name, &token))).await
+            dashboard(env, &db, &req, now, specs, Extra::NewToken(&name, &token)).await
         }
         (Method::Post, "/admin/network/clear-history") => {
             same_origin(&req)?;
             let form = req.form_data().await?;
-            let channel = match form.get("channel") {
-                Some(FormEntry::Field(channel)) => channel.trim().to_string(),
-                _ => String::new(),
+            let channel = form_field(&form, "channel");
+            // Which network: a private one by its id, or the public one.
+            let stub = match form_field(&form, "network").as_str() {
+                "" => network_stub(env)?,
+                id => private_stub(
+                    env,
+                    specs
+                        .iter()
+                        .find(|spec| spec.id == id)
+                        .ok_or_else(|| ApiError::new(404, "Not found"))?,
+                )?,
             };
-            let mut init = worker::RequestInit::new();
-            init.with_method(Method::Post)
-                .with_body(Some(JsValue::from_str(
-                    &json!({"channel": channel}).to_string(),
-                )));
-            let request = Request::new_with_init("https://network/clear-history", &init)?;
-            let response = network_stub(env)?.fetch_with_request(request).await?;
-            if response.status_code() != 200 {
-                return Err(ApiError::new(400, "That is not a channel name."));
+            let (status, _) =
+                network_call(&stub, "/clear-history", json!({"channel": channel})).await?;
+            if status != 200 {
+                let notice = "That is not a channel name.";
+                return dashboard(env, &db, &req, now, specs, Extra::Notice(notice)).await;
             }
             let mut url = req.url()?;
             url.set_path("/admin");
@@ -527,30 +626,128 @@ async fn admin_route(
     }
 }
 
+/// The owner's changes to a private network's members:
+/// `<id>/members` adds one, `<id>/members/<name>/<key|role|remove>` changes one.
+async fn member_route(
+    mut req: Request,
+    env: &Env,
+    db: &D1Database,
+    now: i64,
+    specs: &[NetworkSpec],
+    rest: &str,
+) -> ApiResult<Response> {
+    let parts: Vec<&str> = rest.split('/').collect();
+    let not_found = || ApiError::new(404, "Not found");
+    let spec = specs
+        .iter()
+        .find(|spec| Some(spec.id.as_str()) == parts.first().copied())
+        .ok_or_else(not_found)?;
+    let stub = private_stub(env, spec)?;
+    let form = req.form_data().await?;
+    let (status, answer, shows_key) = match parts.as_slice() {
+        [_, "members"] => {
+            let body = json!({"name": form_field(&form, "name"), "oper": !form_field(&form, "oper").is_empty()});
+            let (status, answer) = network_call(&stub, "/members/add", body).await?;
+            (status, answer, true)
+        }
+        [_, "members", name, "key"] => {
+            let (status, answer) =
+                network_call(&stub, "/members/key", json!({"name": name})).await?;
+            (status, answer, true)
+        }
+        [_, "members", name, "role"] => {
+            let body = json!({"name": name, "oper": form_field(&form, "oper") == "1"});
+            let (status, answer) = network_call(&stub, "/members/role", body).await?;
+            (status, answer, false)
+        }
+        [_, "members", name, "remove"] => {
+            let (status, answer) =
+                network_call(&stub, "/members/remove", json!({"name": name})).await?;
+            (status, answer, false)
+        }
+        _ => return Err(not_found()),
+    };
+    if status != 200 {
+        let notice = answer["error"]
+            .as_str()
+            .unwrap_or("That didn't work. Please try again.")
+            .to_string();
+        return dashboard(env, db, &req, now, specs, Extra::Notice(&notice)).await;
+    }
+    if shows_key {
+        let account = answer["name"].as_str().unwrap_or_default().to_string();
+        let key = answer["key"].as_str().unwrap_or_default().to_string();
+        let extra = Extra::NewKey {
+            spec,
+            account: &account,
+            key: &key,
+        };
+        return dashboard(env, db, &req, now, specs, extra).await;
+    }
+    let mut url = req.url()?;
+    url.set_path("/admin");
+    Ok(see_other(&url)?)
+}
+
 async fn dashboard(
     env: &Env,
     db: &D1Database,
     req: &Request,
     now: i64,
-    new_token: Option<(&str, &str)>,
+    specs: &[NetworkSpec],
+    extra: Extra<'_>,
 ) -> ApiResult<Response> {
     let stats = store::stats(db, now).await?;
     let model = env
         .var("AI_MODEL")
         .map(|var| var.to_string())
         .unwrap_or_default();
-    let report = network_report(env).await;
+    let report = network_report(network_stub(env)).await;
     let host = req.url()?.host_str().unwrap_or_default().to_string();
     let address = format!("wss://{host}/irc");
-    let network = report.as_ref().map(|report| (report, address.as_str()));
-    let mut response = Response::from_html(admin::page(
-        &stats,
-        &model,
-        crate::VERSION,
-        network,
-        new_token,
+    let mut private_reports = Vec::with_capacity(specs.len());
+    for spec in specs {
+        private_reports.push(network_report(private_stub(env, spec)).await);
+    }
+    let addresses: Vec<String> = specs.iter().map(NetworkSpec::address).collect();
+    let private = specs
+        .iter()
+        .zip(&private_reports)
+        .zip(&addresses)
+        .map(|((spec, report), address)| admin::PrivateNetwork {
+            id: &spec.id,
+            name: &spec.name,
+            address,
+            report: report.as_ref(),
+        })
+        .collect();
+    let new_key_address;
+    let mut page = admin::Dashboard {
+        stats: &stats,
+        model: &model,
+        version: crate::VERSION,
+        network: report.as_ref().map(|report| (report, address.as_str())),
+        private,
+        new_token: None,
+        new_key: None,
+        notice: None,
         now,
-    ))?;
+    };
+    match extra {
+        Extra::None => {}
+        Extra::NewToken(name, token) => page.new_token = Some((name, token)),
+        Extra::NewKey { spec, account, key } => {
+            new_key_address = spec.address();
+            page.new_key = Some(admin::NewKey {
+                network: &spec.name,
+                address: &new_key_address,
+                account,
+                key,
+            });
+        }
+        Extra::Notice(text) => page.notice = Some(text),
+    }
+    let mut response = Response::from_html(admin::page(&page))?;
     response.headers_mut().set(
         "Content-Security-Policy",
         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
@@ -580,7 +777,7 @@ fn same_origin(req: &Request) -> ApiResult<()> {
 }
 
 /// 32 bytes from the runtime's cryptographic random source.
-fn random_bytes() -> worker::Result<[u8; 32]> {
+pub(crate) fn random_bytes() -> worker::Result<[u8; 32]> {
     let crypto = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("crypto"))?;
     let get_random_values: js_sys::Function =
         js_sys::Reflect::get(&crypto, &JsValue::from_str("getRandomValues"))?.dyn_into()?;

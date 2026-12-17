@@ -1,6 +1,7 @@
-//! Cloud companion for Chat App: the Chat App IRC network, catch-up
-//! summaries, translation and an assistant, link previews, per-device
-//! tokens and the owner dashboard.
+//! Cloud companion for Chat App: the Chat App IRC network, private
+//! members-only networks on their own domains, catch-up summaries,
+//! translation and an assistant, link previews, per-device tokens and the
+//! owner dashboard.
 //!
 //! The logic lives in plain modules with unit tests; `service` holds the
 //! request handlers, which only build for the WebAssembly runtime.
@@ -9,6 +10,7 @@ pub mod admin;
 pub mod ai;
 pub mod auth;
 pub mod irc;
+pub mod networks;
 pub mod preview;
 pub mod store;
 

@@ -1,14 +1,15 @@
 # Chat App Cloud
 
-The cloud service behind the Chat App network and Chat App's smart features:
+The cloud service behind the Chat App network, private networks and Chat App's smart features:
 
 - **The Chat App network:** an IRC network at `wss://<service>/irc`, for Chat App and any client that speaks IRC over WebSocket.
+- **Private networks:** members-only IRC networks on their own domains, like the RaptorLabs network at `wss://irc.raptorlabs.chat`, each with its own members, channels and history.
 - **Catch-up summaries** of what you missed in a channel.
 - **Translation** of messages, keeping nicknames, links and code intact.
 - **An assistant** that answers questions, using the conversation for context when asked.
 - **Link previews** with title, description and site name. The service fetches the pages, so the sites behind the links never see your address.
 - **Device tokens:** each computer gets its own token, which can be revoked.
-- **Owner dashboard** at `/admin`: who is on the network and its busiest channels, with a button to clear a channel's history; then requests, exact AI cost, speed, errors and devices for the last day, week and month.
+- **Owner dashboard** at `/admin`: who is on each network and its busiest channels, with a button to clear a channel's history; each private network's members, with buttons to add one (their access key is shown once), give a new key, make an operator and remove; then requests, exact AI cost, speed, errors and devices for the last day, week and month.
 
 Every request is limited per device and recorded with its exact AI usage.
 
@@ -32,6 +33,30 @@ line per message. Anyone can connect; no device token is needed.
   and flood control on every connection.
 - **Staying connected:** idle connections cost nothing and stay open, and the server
   keeps everyone connected through most updates.
+
+## Private networks
+
+A private network is a members-only network on its own domain. Each one is listed by id
+in the deployment's `NETWORKS` setting, with its name, its server's host name, the host
+names that serve it, its lobby channel and topic, and how many days of history it keeps.
+Its domains are added to the deployment's routes.
+
+- **Members only:** the owner adds members on the dashboard and gets each one's access
+  key, shown once. Members log in with SASL PLAIN (account name and access key), or with
+  `PASS <account>:<key>` in apps without SASL. Anyone else is turned away before they can
+  see anything, and three wrong keys close the connection.
+- **Keys** are 256-bit random secrets, stored only as SHA-256 digests. A new key, or
+  removing a member, ends that member's open sessions at once.
+- **Names:** a member's nickname is their account name, or it with a suffix after `_` or
+  `|`, like `bob_laptop`, so nobody can pose as another member. Joins and `WHOIS` show
+  the account.
+- **Privacy:** members' hosts read `<network>/<account>`, never an address. Channel
+  history is kept for 30 days; private messages are never stored.
+- **Operators** are chosen on the dashboard. There is no operator password.
+- **Separate:** every network has its own storage. Nothing is shared with the public
+  network or between private networks.
+- **Its domain** serves the network's WebSocket address, and a page for browsers that
+  says how to connect. Nothing else is served there.
 
 ## API
 
@@ -60,6 +85,6 @@ Secrets:
 | Name | Purpose |
 | --- | --- |
 | `ADMIN_PASSWORD` | Owner dashboard password. Device tokens are created on the dashboard and shown once. |
-| `IRC_CLOAK_KEY` | Key for the hashes that hide visitors' addresses. Changing it changes every cloak. |
+| `IRC_CLOAK_KEY` | Key for the hashes that hide visitors' addresses, different on every network. Changing it changes every cloak. |
 | `IRC_OPER_PASSWORD` | Lets the owner become a network operator with `/oper admin <password>`. |
 | `IRC_PASSWORD` | Optional. When set, the network asks every client for this password. |

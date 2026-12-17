@@ -119,14 +119,15 @@ pub fn normalize_mask(mask: &str) -> String {
 }
 
 /// A stable pseudonym for an address, so hostmasks never reveal where
-/// people connect from. Keyed, so it can't be reversed by trying every address.
-pub fn cloak(key: &str, address: &str) -> String {
+/// people connect from. Keyed, so it can't be reversed by trying every
+/// address. It ends in `.<suffix>`, the network's own.
+pub fn cloak(key: &str, address: &str, suffix: &str) -> String {
     let mac = hmac_sha256(key.as_bytes(), address.as_bytes());
     let mut out = String::with_capacity(16);
     for byte in &mac[..5] {
         out.push_str(&format!("{byte:02x}"));
     }
-    format!("{out}.chatapp")
+    format!("{out}.{suffix}")
 }
 
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
@@ -295,12 +296,13 @@ mod tests {
 
     #[test]
     fn cloaks_are_stable_and_keyed() {
-        let one = cloak("key", "198.51.100.7");
-        assert_eq!(one, cloak("key", "198.51.100.7"));
-        assert_ne!(one, cloak("other key", "198.51.100.7"));
-        assert_ne!(one, cloak("key", "198.51.100.8"));
+        let one = cloak("key", "198.51.100.7", "chatapp");
+        assert_eq!(one, cloak("key", "198.51.100.7", "chatapp"));
+        assert_ne!(one, cloak("other key", "198.51.100.7", "chatapp"));
+        assert_ne!(one, cloak("key", "198.51.100.8", "chatapp"));
         assert!(one.ends_with(".chatapp"));
         assert_eq!(one.len(), "0123456789.chatapp".len());
+        assert!(cloak("key", "198.51.100.7", "team").ends_with(".team"));
     }
 
     #[test]

@@ -4,6 +4,8 @@
 use sha2::{Digest, Sha256};
 
 const TOKEN_PREFIX: &str = "cat_";
+/// Access keys for members of private networks.
+const ACCESS_KEY_PREFIX: &str = "cak_";
 
 pub fn sha256_hex(text: &str) -> String {
     hex(Sha256::digest(text.as_bytes()))
@@ -20,6 +22,12 @@ pub fn hex(bytes: impl AsRef<[u8]>) -> String {
 /// A new device token from 32 random bytes.
 pub fn new_token(random: &[u8; 32]) -> String {
     format!("{TOKEN_PREFIX}{}", base64url(random))
+}
+
+/// A new access key for a member account, from 32 random bytes. The prefix
+/// makes leaked keys easy to recognize.
+pub fn new_access_key(random: &[u8; 32]) -> String {
+    format!("{ACCESS_KEY_PREFIX}{}", base64url(random))
 }
 
 /// The token in an `Authorization: Bearer …` header, if it looks like one of ours.
@@ -115,6 +123,9 @@ mod tests {
         assert_eq!(bearer(Some("Bearer other")), None);
         assert_eq!(bearer(Some("Basic abc")), None);
         assert_eq!(bearer(None), None);
+        let key = new_access_key(&[9u8; 32]);
+        assert!(key.starts_with("cak_") && key.len() == 47);
+        assert!(!key.contains([':', ' ']), "keys work as PASS account:key");
     }
 
     #[test]

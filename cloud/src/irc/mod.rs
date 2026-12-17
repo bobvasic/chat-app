@@ -840,6 +840,11 @@ impl Network {
         self.send_isupport(id);
         self.send_lusers(id);
         self.send_motd(id);
+        // Operator accounts are operators from the start; say so.
+        if let Some(conn) = self.conns.get(&id).filter(|c| c.oper).cloned() {
+            let mode = Self::user_msg(&conn, "MODE", vec![conn.nick.clone(), "+o".into()]);
+            self.send(id, &mode);
+        }
         log_event("irc_registered", &nick);
     }
 

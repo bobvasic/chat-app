@@ -149,27 +149,32 @@ jobs:
             dist/screenshot-linux-deb.png
           if-no-files-found: ignore
 
+  # Built on a plain runner with a fresh SDK: updating the SDK that a
+  # ready-made build container ships with can fail across file systems.
   flatpak:
     name: Linux (any distribution)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
-      options: --privileged
     steps:
       - uses: actions/checkout@v7
 
-      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
-        with:
-          bundle: ChatApp-Linux.flatpak
-          manifest-path: packaging/linux/io.github.bobvasic.ChatApp.yml
-          cache-key: flatpak-builder-${{ github.sha }}
-          upload-artifact: false
+      - name: Install the build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+
+      - name: Build the package
+        run: |
+          flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --force-clean \
+            --repo=dist/repo dist/build packaging/linux/io.github.bobvasic.ChatApp.yml
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            dist/repo dist/ChatApp-Linux.flatpak io.github.bobvasic.ChatApp
 
       - uses: actions/upload-artifact@v7
         with:
           name: linux-flatpak
-          path: ChatApp-Linux.flatpak
+          path: dist/ChatApp-Linux.flatpak
 
   flatpak-opens:
     name: Linux (any distribution) opens

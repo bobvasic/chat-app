@@ -7,6 +7,7 @@
 pub mod admin;
 pub mod ai;
 pub mod auth;
+pub mod irc;
 pub mod preview;
 pub mod store;
 
